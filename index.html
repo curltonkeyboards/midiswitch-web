@@ -148,6 +148,38 @@ body {
     justify-content: center;
     align-items: center;
 }
+#fw {
+    position: fixed;
+    inset: 0;
+    z-index: 96;
+    background-color: rgba(0, 0, 0, 0.6);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+#fw_inner {
+    background-color: #454545;
+    color: white;
+    padding: 1.5em 2.5em;
+    border-radius: 1em;
+    width: min(30em, 80%);
+    text-align: center;
+}
+#fw_inner h2 { margin: 0 0 0.8em; font-size: 1.3em; }
+#fw_bar { width: 100%; height: 1.4em; }
+#fw_text { min-height: 2.6em; margin: 0.6em 0; }
+#fw_ask { margin: 1em 0; padding: 1em; border-radius: 0.8em; background-color: #5a5a5a; }
+#fw_ask p { margin: 0 0 0.8em; }
+#fw_ask p:last-child { margin: 0; }
+#fw_continue {
+    font: inherit;
+    font-weight: 600;
+    padding: 0.6em 1.6em;
+    border: none;
+    border-radius: 0.6em;
+    cursor: pointer;
+}
+#fw_note { margin: 0; font-size: 0.85em; opacity: 0.75; }
 #file_ask {
     position: fixed;
     inset: 0;
@@ -206,7 +238,7 @@ body {
         <div id="landing_progress"><div id="landing_progress_fill"></div></div>
         <p id="landing_status"></p>
     </div>
-    <div id="version">a9f300b00f93b0d8deb92cbb32156bf5197fddf6</div>
+    <div id="version">208be703b38fb4d69bbac4c96c0695abb9caa37e</div>
 </div>
 
 <div id="unlock" style="display:none">
@@ -223,6 +255,19 @@ body {
     <div id="file_ask_inner">
         <p>Choose the file to open.</p>
         <p><button id="file_choose">Choose a file...</button> <button id="file_cancel">Cancel</button></p>
+    </div>
+</div>
+
+<div id="fw" style="display:none">
+    <div id="fw_inner">
+        <h2>Updating the firmware</h2>
+        <p><progress id="fw_bar" value="0" max="100"></progress></p>
+        <p id="fw_text"></p>
+        <div id="fw_ask" style="display:none">
+            <p id="fw_ask_text"></p>
+            <p><button id="fw_continue">Continue</button></p>
+        </div>
+        <p id="fw_note">Keep this tab open and do not unplug the keyboard.</p>
     </div>
 </div>
 
@@ -253,12 +298,149 @@ body {
         _vialglue_set_response_error();
     }
 
+    // The app takes reports 32 bytes at a time. The keyboard in update mode sends 64: such a
+    // report is handed over as two halves, the second on the app's very next read.
+    var g_device = null, g_device_gone = false, g_desc_gen = 0, g_second_half = null;
+
+    function hand_over(report) {
+        if (report.length > 32) {
+            g_second_half = report.subarray(32, 64);
+            report = report.subarray(0, 32);
+        }
+        deliver_report(report);
+    }
+
+    function take_report(report) {
+        if (g_read_waiting) {
+            clearTimeout(g_read_timeout);
+            g_read_waiting = false;
+            hand_over(report);
+        } else {
+            if (g_reports.length >= 256) g_reports.shift();
+            g_reports.push(report);
+        }
+    }
+
+    function has_usage(device, usage) {
+        return device.collections.some(function(c) { return c.usagePage == 0xFF4D && c.usage == usage; });
+    }
+
+    function set_desc(desc) {
+        desc.gen = ++g_desc_gen;
+        _vialglue_set_device_desc(allocateUTF8(JSON.stringify(desc)));
+    }
+
+    // Takes a keyboard into use: running its firmware, or (boot) in update mode.
+    async function use_device(device, boot) {
+        if (!device.opened) await device.open();
+        device.oninputreport = function(ev) {
+            var size = boot ? 64 : 32, bytes = new Uint8Array(size);
+            for (var i = 0; i < size && i < ev.data.byteLength; ++i) {
+                bytes[i] = ev.data.getUint8(i);
+            }
+            take_report(bytes);
+        };
+        g_reports = [];
+        g_second_half = null;
+        g_device = device;
+        g_device_gone = false;
+        set_desc({
+            path: boot ? "/webhid-boot" : "/webhid",
+            vendor_id: device.vendorId,
+            product_id: device.productId,
+            serial_number: "",
+            release_number: 1,
+            manufacturer_string: "",
+            product_string: device.productName,
+            usage_page: 0xFF4D,
+            usage: boot ? 0x55 : 0x53,
+            interface_number: 1
+        });
+    }
+
+    if ("hid" in navigator) {
+        navigator.hid.addEventListener("disconnect", function(ev) {
+            if (ev.device === g_device) g_device_gone = true;
+        });
+    }
+
+    function sleep(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); }
+
+    // ---- firmware update ----
+    // The app runs the update in one go and cannot draw meanwhile, so the page shows how it is
+    // going. The keyboard restarts twice or three times on the way (into update mode, back into
+    // its firmware, and once more when its settings are put back); each time the page lets go of
+    // the old device and takes up the new one. The browser hands a device over by itself only if
+    // it was allowed before; otherwise the user has to choose it, which needs a click.
+    var g_picked = null;
+
+    function fw_update(request) {
+        var box = document.getElementById("fw");
+        if (request.show === true) {
+            document.getElementById("fw_ask").style.display = "none";
+            box.style.display = "";
+        }
+        if (request.show === false) box.style.display = "none";
+        if (request.pct !== undefined) document.getElementById("fw_bar").value = request.pct;
+        if (request.text) document.getElementById("fw_text").textContent = request.text;
+    }
+
+    async function switch_device(to) {
+        var boot = to == "boot", usage = boot ? 0x55 : 0x53, old = g_device, started = Date.now();
+        var ask = document.getElementById("fw_ask");
+        g_picked = null;
+        // the device that is restarting goes first (if it never does, it is used as it is)
+        while (old && !g_device_gone && Date.now() - started < 10000) await sleep(200);
+        var found = (old && !g_device_gone && has_usage(old, usage)) ? old : null;
+        if (old && !found) {
+            old.oninputreport = null;
+            try { await old.close(); } catch (e) {}
+        }
+        g_device = null;
+        var asked = false;
+        while (Date.now() - started < 170000) {
+            if (!found) {
+                var have = [];
+                try { have = (await navigator.hid.getDevices()).filter(function(d) { return has_usage(d, usage); }); } catch (e) {}
+                found = have[0] || g_picked;
+            }
+            if (found) {
+                try {
+                    await use_device(found, boot);
+                    ask.style.display = "none";
+                    return;
+                } catch (e) {
+                    found = null;       // not ready yet, or gone again
+                    g_picked = null;
+                }
+            } else if (!asked && Date.now() - started > 4000) {
+                asked = true;
+                document.getElementById("fw_ask_text").textContent = boot
+                    ? "The keyboard has restarted in update mode. The browser needs your say-so to carry on: click Continue, then choose the MIDIswitch in the list."
+                    : "The keyboard has restarted. The browser needs your say-so to carry on: click Continue, then choose the MIDIswitch in the list.";
+                document.getElementById("fw_continue").onclick = function() {
+                    navigator.hid.requestDevice({filters: [{usagePage: 0xFF4D, usage: usage}]}).then(function(devices) {
+                        g_picked = devices.filter(function(d) { return has_usage(d, usage); })[0] || null;
+                    }, function() {});
+                };
+                ask.style.display = "";
+            }
+            await sleep(400);
+        }
+        ask.style.display = "none";
+        set_desc({gone: true});
+    }
+
     function my_onmessage(e) {
         if (e.data.cmd == "write_device") {
-            g_device.sendReport(0, new Uint8Array(e.data.data));
+            if (g_device) g_device.sendReport(0, new Uint8Array(e.data.data)).catch(function() {});
         } else if (e.data.cmd == "read_device") {
-            if (g_reports.length) {
-                deliver_report(g_reports.shift());
+            if (g_second_half) {
+                var half = g_second_half;
+                g_second_half = null;
+                deliver_report(half);
+            } else if (g_reports.length) {
+                hand_over(g_reports.shift());
             } else {
                 g_read_waiting = true;
                 g_read_timeout = setTimeout(read_timeout, Math.max(e.data.timeout, 0));
@@ -297,8 +479,16 @@ body {
             setTimeout(function() { window.dispatchEvent(new Event("resize")); }, 2000);
         } else if (e.data.cmd == "progress") {
             // (the app's requests about files come by the same road: see web_dialogs.py)
-            if ((e.data.text || "").indexOf("msw-file:") === 0) {
-                file_request(JSON.parse(e.data.text.slice(9)));
+            var text = e.data.text || "";
+            if (text.indexOf("msw-file:") === 0) {
+                file_request(JSON.parse(text.slice(9)));
+            } else if (text.indexOf("msw-hid-switch:") === 0) {
+                switch_device(text.slice(15));
+            } else if (text.indexOf("msw-hid:") === 0) {
+                // a report for the keyboard in update mode (64 bytes, as hex)
+                var report = new Uint8Array((text.length - 8) / 2);
+                for (var i = 0; i < report.length; ++i) report[i] = parseInt(text.substr(8 + 2 * i, 2), 16);
+                if (g_device) g_device.sendReport(0, report).catch(function() {});
             } else {
                 set_progress(e.data.percent, e.data.text);
             }
@@ -345,7 +535,9 @@ body {
     }
 
     function file_request(request) {
-        if (request.do == "save") {
+        if (request.do == "fw") {
+            fw_update(request);
+        } else if (request.do == "save") {
             var raw = atob(request.data), bytes = new Uint8Array(raw.length);
             for (var i = 0; i < raw.length; ++i) bytes[i] = raw.charCodeAt(i);
             var link = document.createElement("a");
@@ -490,10 +682,13 @@ body {
         set_status("Choose your MIDIswitch in the browser window...");
         var devices;
         try {
-            devices = await navigator.hid.requestDevice({filters: [{usagePage: 0xFF4D, usage: 0x53}]});
+            // (usage 0x55: a keyboard in update mode, after an update that was interrupted)
+            devices = await navigator.hid.requestDevice({filters: [{usagePage: 0xFF4D, usage: 0x53},
+                                                                   {usagePage: 0xFF4D, usage: 0x55}]});
         } catch (e) {
             devices = [];
         }
+        devices = devices.filter(function(d) { return has_usage(d, 0x53) || has_usage(d, 0x55); });
         if (devices.length != 1) {
             set_status("No MIDIswitch selected.");
             set_choices_enabled(true);
@@ -507,36 +702,8 @@ body {
             set_choices_enabled(true);
             return;
         }
-        devices[0].oninputreport = function(ev) {
-            var bytes = new Uint8Array(32);
-            for (var i = 0; i < 32 && i < ev.data.byteLength; ++i) {
-                bytes[i] = ev.data.getUint8(i);
-            }
-            if (g_read_waiting) {
-                clearTimeout(g_read_timeout);
-                g_read_waiting = false;
-                deliver_report(bytes);
-            } else {
-                if (g_reports.length >= 256) g_reports.shift();
-                g_reports.push(bytes);
-            }
-        }
-
-        g_device = devices[0];
-        var device_desc = {
-            path: "/webhid",
-            vendor_id: g_device.vendorId,
-            product_id: g_device.productId,
-            serial_number: "",
-            release_number: 1,
-            manufacturer_string: "",
-            product_string: g_device.productName,
-            usage_page: 0xFF4D,
-            usage: 0x53,
-            interface_number: 1
-        };
         await wait_alive();
-        _vialglue_set_device_desc(allocateUTF8(JSON.stringify(device_desc)));
+        await use_device(devices[0], has_usage(devices[0], 0x55));
 
         start_app(false);
     }
@@ -556,6 +723,6 @@ body {
     };
 </script>
 
-<script src="main-941197011ac0d89e990b80c717e11db3f3be4ebb5fb023474e480c8da5f76f5e.js"></script>
+<script src="main-17dd36f1545468c63ede070371087c1165012760f036a50e6b66bf4e194237ee.js"></script>
 
 </body>
