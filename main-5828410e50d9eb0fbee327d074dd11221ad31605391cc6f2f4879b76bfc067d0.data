@@ -11773,6 +11773,7 @@ class GroupedEditor(BasicEditor):
 # SPDX-License-Identifier: GPL-2.0-or-later
 import json
 import ui_mode
+from web_dialogs import run_dialog, ask_yes_no, ask_text
 import struct
 
 import sys
@@ -14795,42 +14796,47 @@ class KeymapEditor(BasicEditor):
         if self.keyboard is None:
             return
         presets = self._custom_presets()
-        name, ok = QInputDialog.getText(
+        def named(name):
+            name = name.strip()
+            if not name:
+                return
+            existing = [position for position, entry in enumerate(presets) if entry["name"] == name]
+
+            def save():
+                entry = self._layer_as_preset(name)
+                if existing:
+                    presets[existing[0]] = entry
+                else:
+                    presets.append(entry)
+                self._store_custom_presets(presets)
+                self.preset_menu_btn.setText(name)
+                self.preset_menu_btn.setToolTip(tr("KeymapEditor", "Saved under Presets > Custom layouts."))
+
+            if existing:
+                ask_yes_no(
+                    None, tr("KeymapEditor", "Save layer as preset"),
+                    tr("KeymapEditor", 'There is already a preset called "{}". Replace it?').format(name),
+                    save)
+            else:
+                save()
+
+        ask_text(
             None, tr("KeymapEditor", "Save layer as preset"),
             tr("KeymapEditor", "Name for this preset (Layer {} as it is now):").format(self.current_layer + 1),
-            text=tr("KeymapEditor", "My layout {}").format(len(presets) + 1))
-        name = name.strip() if ok else ""
-        if not name:
-            return
-        existing = [position for position, entry in enumerate(presets) if entry["name"] == name]
-        if existing:
-            answer = QMessageBox.question(
-                None, tr("KeymapEditor", "Save layer as preset"),
-                tr("KeymapEditor", 'There is already a preset called "{}". Replace it?').format(name),
-                QMessageBox.Yes | QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                return
-        entry = self._layer_as_preset(name)
-        if existing:
-            presets[existing[0]] = entry
-        else:
-            presets.append(entry)
-        self._store_custom_presets(presets)
-        self.preset_menu_btn.setText(name)
-        self.preset_menu_btn.setToolTip(tr("KeymapEditor", "Saved under Presets > Custom layouts."))
+            tr("KeymapEditor", "My layout {}").format(len(presets) + 1), named)
 
     def _on_delete_custom_preset(self, position):
         presets = self._custom_presets()
         if not 0 <= position < len(presets):
             return
-        answer = QMessageBox.question(
+        def delete():
+            del presets[position]
+            self._store_custom_presets(presets)
+
+        ask_yes_no(
             None, tr("KeymapEditor", "Delete a saved layout"),
             tr("KeymapEditor", 'Delete the saved layout "{}"? This cannot be undone.').format(presets[position]["name"]),
-            QMessageBox.Yes | QMessageBox.No)
-        if answer != QMessageBox.Yes:
-            return
-        del presets[position]
-        self._store_custom_presets(presets)
+            delete)
 
     def _on_custom_preset(self, position):
         """Put a saved layer back: the rows that are ticked in the dialog, each on the row it came from."""
@@ -14853,7 +14859,9 @@ class KeymapEditor(BasicEditor):
                 state.use_tuning(tuning)        # (the keys are then named for the tuning they were made in)
             return [entry["keys"][row] for row in selected_rows]
 
-        if self._apply_tuning_preset(entry["name"], note, None, rows_of=whole) and entry.get("encoder"):
+        def encoder_too():
+            if not entry.get("encoder"):
+                return
             turn_left, turn_right, press = entry["encoder"]
             layer = self.current_layer
             self.keyboard.set_encoder(layer, 0, 0, turn_left)
@@ -14861,6 +14869,8 @@ class KeymapEditor(BasicEditor):
             self.keyboard.set_key(layer, 5, 0, press)
             self.encoder_assign.set_layer(self.current_layer, self.keyboard)
             self.refresh_layer_display()
+
+        self._apply_tuning_preset(entry["name"], note, None, rows_of=whole, after=encoder_too)
 
     def _fill_microtonal_menu(self):
         from microtonal import microtonal, BUILTIN_COUNT, USER_SLOTS
@@ -14929,10 +14939,11 @@ class KeymapEditor(BasicEditor):
         elif preset_type == PRESET_TYPE_QB_COLUMN:
             self._apply_quickbuild_fill(name, description, generator, column=True)
 
-    def _apply_tuning_preset(self, name, description, generator, rows_of=None):
+    def _apply_tuning_preset(self, name, description, generator, rows_of=None, after=None):
         """Show dialog for tuning preset with row selection checkboxes. `rows_of`
         (instead of a generator): given the ticked matrix rows, returns the keys of
-        each of them. Returns True if the preset was applied."""
+        each of them. `after` is called once the preset has been applied (on the web
+        that is later than this returns: see web_dialogs)."""
         dlg = QDialog(None)
         dlg.setWindowTitle(tr("KeymapEditor", "Apply Tuning Preset"))
         dlg.setMinimumWidth(320)
@@ -14988,29 +14999,31 @@ class KeymapEditor(BasicEditor):
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
 
-        if dlg.exec_() != QDialog.Accepted:
-            return False
+        def apply():
+            # Determine which matrix rows are selected (user row 1-5 = matrix row 0-4)
+            selected_rows = [i for i, cb in enumerate(row_checks) if cb.isChecked()]
+            if not selected_rows:
+                return False
 
-        # Determine which matrix rows are selected (user row 1-5 = matrix row 0-4)
-        selected_rows = [i for i, cb in enumerate(row_checks) if cb.isChecked()]
-        if not selected_rows:
-            return False
+            # Generate preset grid scaled to the number of selected rows
+            num_rows = len(selected_rows)
+            grid = rows_of(selected_rows) if rows_of is not None else generator(num_rows)
 
-        # Generate preset grid scaled to the number of selected rows
-        num_rows = len(selected_rows)
-        grid = rows_of(selected_rows) if rows_of is not None else generator(num_rows)
+            # Map generated grid rows to selected matrix rows
+            # Grid row 0 = topmost selected row, grid row -1 = bottommost selected row
+            layer = self.current_layer
+            for grid_idx, matrix_row in enumerate(selected_rows):
+                for col in range(14):
+                    keycode = grid[grid_idx][col]
+                    self.keyboard.set_key(layer, matrix_row, col, keycode)
 
-        # Map generated grid rows to selected matrix rows
-        # Grid row 0 = topmost selected row, grid row -1 = bottommost selected row
-        layer = self.current_layer
-        for grid_idx, matrix_row in enumerate(selected_rows):
-            for col in range(14):
-                keycode = grid[grid_idx][col]
-                self.keyboard.set_key(layer, matrix_row, col, keycode)
+            self.refresh_layer_display()
+            self._schedule_rescan()
+            if after is not None:
+                after()
+            return True
 
-        self.refresh_layer_display()
-        self._schedule_rescan()
-        return True
+        return bool(run_dialog(dlg, apply))
 
     def _apply_quickbuild_fill(self, name, description, generator, column):
         """Fill one row (14 keys) or one column (5 keys) with QuickBuild keys,
@@ -15076,19 +15089,19 @@ class KeymapEditor(BasicEditor):
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
 
-        if dlg.exec_() != QDialog.Accepted:
-            return
+        def apply():
+            pos = pos_spin.value() - 1
+            keycodes = generator(start_spin.value(), length)
+            layer = self.current_layer
+            for i, kc in enumerate(keycodes):
+                # Column fills top to bottom, row fills left to right.
+                row, col = (i, pos) if column else (pos, i)
+                self.keyboard.set_key(layer, row, col, kc)
 
-        pos = pos_spin.value() - 1
-        keycodes = generator(start_spin.value(), length)
-        layer = self.current_layer
-        for i, kc in enumerate(keycodes):
-            # Column fills top to bottom, row fills left to right.
-            row, col = (i, pos) if column else (pos, i)
-            self.keyboard.set_key(layer, row, col, kc)
+            self.refresh_layer_display()
+            self._schedule_rescan()
 
-        self.refresh_layer_display()
-        self._schedule_rescan()
+        run_dialog(dlg, apply)
 
     def _on_individual_encoder_selected(self, entry):
         """Handle encoder preset — confirm and apply to the single encoder."""
@@ -15099,7 +15112,18 @@ class KeymapEditor(BasicEditor):
         self.preset_menu_btn.setText(name)
         self.preset_menu_btn.setToolTip(description)
 
-        ret = QMessageBox.question(
+        def apply():
+            layer = self.current_layer
+            # Single encoder = enc_idx 0; press is the firmware click at row 5, col 0.
+            self.keyboard.set_encoder(layer, 0, 1, enc_cw)
+            self.keyboard.set_encoder(layer, 0, 0, enc_ccw)
+            self.keyboard.set_key(layer, 5, 0, enc_press)
+
+            self.encoder_assign.set_layer(self.current_layer, self.keyboard)
+            self.refresh_layer_display()
+            self._schedule_rescan()
+
+        ask_yes_no(
             None,
             tr("KeymapEditor", "Apply Encoder Preset"),
             tr("KeymapEditor",
@@ -15107,20 +15131,7 @@ class KeymapEditor(BasicEditor):
                '{}\n\n'
                'This will overwrite the encoder assignment.'.format(
                    name, self.current_layer + 1, description)),
-            QMessageBox.Yes | QMessageBox.No
-        )
-        if ret != QMessageBox.Yes:
-            return
-
-        layer = self.current_layer
-        # Single encoder = enc_idx 0; press is the firmware click at row 5, col 0.
-        self.keyboard.set_encoder(layer, 0, 1, enc_cw)
-        self.keyboard.set_encoder(layer, 0, 0, enc_ccw)
-        self.keyboard.set_key(layer, 5, 0, enc_press)
-
-        self.encoder_assign.set_layer(self.current_layer, self.keyboard)
-        self.refresh_layer_display()
-        self._schedule_rescan()
+            apply)
 
     def on_empty_space_clicked(self):
         self.container.deselect()
@@ -178175,6 +178186,73 @@ class VialVirtualKeyboard(VialKeyboard):
     def close(self):
         pass
 # SPDX-License-Identifier: GPL-2.0-or-later
+"""Asking the user something, in a way that also works in the browser.
+
+On the desktop a dialog can wait for its answer (exec_). The web build cannot wait: there a dialog
+has to be shown and the work done later, when the answer comes. These helpers take what should
+happen on the answer as a function, and do whichever the platform allows, so the calling code is
+written once:
+
+    run_dialog(dlg, on_accept)                      a dialog of one's own, with OK / Cancel
+    ask_yes_no(parent, title, text, on_yes)         a Yes / No question
+    ask_text(parent, title, label, text, on_text)   a line of text to type
+
+(webmain.py makes any remaining plain exec_() safe on the web, but with its answer lost. Use these
+wherever the answer matters.)"""
+
+import sys
+
+from PyQt5.QtWidgets import QDialog, QMessageBox, QInputDialog
+
+ON_WEB = sys.platform == "emscripten"
+
+_open = []      # dialogs showing on the web, kept alive until they close
+
+
+def _show(dialog):
+    _open.append(dialog)
+    dialog.finished.connect(lambda _result, d=dialog: _open.remove(d) if d in _open else None)
+    dialog.show()
+
+
+def run_dialog(dialog, on_accept):
+    """Shows `dialog`; calls on_accept() if it is accepted. On the desktop this returns what
+    on_accept returned (None if cancelled); on the web it returns None at once."""
+    if ON_WEB:
+        dialog.accepted.connect(on_accept)
+        _show(dialog)
+        return None
+    if dialog.exec_() == QDialog.Accepted:
+        return on_accept()
+    return None
+
+
+def ask_yes_no(parent, title, text, on_yes):
+    """A Yes / No question; calls on_yes() on Yes."""
+    if ON_WEB:
+        box = QMessageBox(QMessageBox.Question, title, text, QMessageBox.Yes | QMessageBox.No, parent)
+        box.finished.connect(lambda result: on_yes() if result == QMessageBox.Yes else None)
+        _show(box)
+        return
+    if QMessageBox.question(parent, title, text, QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+        on_yes()
+
+
+def ask_text(parent, title, label, text, on_text):
+    """Asks for a line of text; calls on_text(what was typed) unless cancelled."""
+    if ON_WEB:
+        box = QInputDialog(parent)
+        box.setInputMode(QInputDialog.TextInput)
+        box.setWindowTitle(title)
+        box.setLabelText(label)
+        box.setTextValue(text)
+        box.accepted.connect(lambda: on_text(box.textValue()))
+        _show(box)
+        return
+    typed, ok = QInputDialog.getText(parent, title, label, text=text)
+    if ok:
+        on_text(typed)
+# SPDX-License-Identifier: GPL-2.0-or-later
 import os
 
 import traceback
@@ -178293,6 +178371,62 @@ def _make_dialogs_non_blocking():
     QMessageBox.about = staticmethod(about)
     QMenu.exec_ = menu_exec
     QMenu.exec = menu_exec
+
+    # A button given a menu with setMenu() opens it from inside Qt, by the same waiting call, where
+    # the patch above cannot reach. So on the web the button keeps the menu itself and pops it up
+    # (without waiting) when it is clicked.
+    from PyQt5.QtWidgets import QPushButton, QToolButton
+
+    def button_set_menu(self, menu):
+        self._web_menu = menu
+        if not getattr(self, "_web_menu_wired", False):
+            self._web_menu_wired = True
+            self.clicked.connect(lambda *_a, button=self: button_show_menu(button))
+
+    def button_show_menu(self):
+        menu = getattr(self, "_web_menu", None)
+        if menu is not None:
+            menu.popup(self.mapToGlobal(self.rect().bottomLeft()))
+
+    for button_class in (QPushButton, QToolButton):
+        button_class.setMenu = button_set_menu
+        button_class.menu = lambda self: getattr(self, "_web_menu", None)
+        button_class.showMenu = button_show_menu
+
+    # Qt's ready-made "ask and wait" boxes (type a name, pick a file, pick a colour) wait inside Qt
+    # as well. Until the places that use them ask without waiting, the web app says so and carries
+    # on as if the box had been cancelled, which every caller already copes with.
+    from PyQt5.QtWidgets import QInputDialog, QFileDialog, QColorDialog, QFontDialog
+    from PyQt5.QtGui import QColor, QFont, QDrag
+    from PyQt5.QtCore import Qt, QEventLoop
+
+    def not_on_the_web(parent, what):
+        box = QMessageBox(QMessageBox.Information, "Not in the browser version yet",
+                          what + " is not available in the browser version yet. "
+                          "It works in the desktop app: midiswitch.com/pages/downloads",
+                          QMessageBox.Ok, parent if isinstance(parent, QtWidgets.QWidget) else None)
+        _show_non_blocking(box)
+
+    def cancelled(what, answer):
+        def ask(parent=None, *args, **kwargs):
+            not_on_the_web(parent, what)
+            return answer() if callable(answer) else answer
+        return staticmethod(ask)
+
+    for name in ("getText", "getMultiLineText", "getItem"):
+        setattr(QInputDialog, name, cancelled("Typing a name or choosing from a list here", ("", False)))
+    for name in ("getInt", "getDouble"):
+        setattr(QInputDialog, name, cancelled("Typing a number here", (0, False)))
+    for name in ("getOpenFileName", "getSaveFileName"):
+        setattr(QFileDialog, name, cancelled("Opening and saving files", ("", "")))
+    QFileDialog.getOpenFileNames = cancelled("Opening and saving files", lambda: ([], ""))
+    QFileDialog.getExistingDirectory = cancelled("Choosing a folder", "")
+    QColorDialog.getColor = cancelled("The colour picker", lambda: QColor())      # (not valid = cancelled)
+    QFontDialog.getFont = cancelled("Choosing a font", lambda: (QFont(), False))
+
+    # and the last two waiting calls: a drag (the app skips its own on the web already) and a loop of events
+    QDrag.exec_ = QDrag.exec = lambda self, *args: Qt.IgnoreAction
+    QEventLoop.exec_ = QEventLoop.exec = lambda self, *args: 0
 
 
 # Startup log milestones -> (progress %, text shown on the loading page).
