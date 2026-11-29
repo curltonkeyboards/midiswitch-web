@@ -11210,7 +11210,7 @@ import sys
 import threading
 import time
 
-from PyQt5.QtCore import pyqtSignal, Qt
+from PyQt5.QtCore import pyqtSignal, Qt, QTimer
 from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QToolButton, QPlainTextEdit, QProgressBar, \
     QFileDialog, QDialog, QCheckBox, QLabel, QPushButton, QMessageBox
@@ -11220,6 +11220,8 @@ from hidproxy import hid
 from protocol import clone_io
 from protocol import msw_updater as upd
 from util import tr, is_midiswitch_usb_id, RAW_HID_USAGE_PAGE, RAW_HID_USAGE
+import web_dialogs
+from web_dialogs import ON_WEB, ask_open_file, ask_question
 from vial_device import VialKeyboard, VialDummyKeyboard, VialVirtualKeyboard, MswBootloader
 
 WAIT_BOOTLOADER_S = 30
@@ -11230,6 +11232,11 @@ WAIT_KEYBOARD_S = 45
 WAIT_GONE_S = 10
 WAIT_ANSWER_S = 15          # listed -> answering, after a restart
 SETTINGS_PROBE_ADDR = 41     # first keymap byte: an ordinary settings read
+
+# In the browser the update runs in one go on the app's own thread (there is no other), with the
+# page showing its progress over the app. Each time the keyboard restarts as something else the
+# browser may ask the user to pick it again, so the waits are for a person, not a machine.
+WAIT_WEB_S = 180
 
 WHY_TEXT = {
     0: "the app asked it to",
@@ -11314,6 +11321,9 @@ class FirmwareFlasher(BasicEditor):
         self.btn_backups.setText(tr("Flasher", "Show settings backups folder"))
         self.btn_backups.clicked.connect(self.on_show_backups)
         self.addWidget(self.btn_backups, alignment=Qt.AlignLeft)
+        if ON_WEB:
+            self.btn_backups.hide()     # (a web page has no folder to show; the backup is downloaded instead)
+        self._web_percent = -1
 
     # ---- Device state ------------------------------------------------------------
 
@@ -11322,8 +11332,6 @@ class FirmwareFlasher(BasicEditor):
             not isinstance(self.device, (VialDummyKeyboard, VialVirtualKeyboard))
 
     def valid(self):
-        if sys.platform == "emscripten":
-            return False
         return isinstance(self.device, MswBootloader) or self._is_real_keyboard()
 
     def rebuild(self, device):
@@ -11397,12 +11405,12 @@ class FirmwareFlasher(BasicEditor):
     # ---- UI actions ------------------------------------------------------------------
 
     def on_select_file(self):
-        dialog = QFileDialog()
-        dialog.setAcceptMode(QFileDialog.AcceptOpen)
-        dialog.setNameFilters(["MIDIswitch firmware (*.mswfw)"])
-        if dialog.exec_() != QDialog.Accepted:
+        ask_open_file(None, tr("Flasher", "Choose a firmware file"), "MIDIswitch firmware (*.mswfw)",
+                      self._load_file)
+
+    def _load_file(self, path):
+        if self.running:
             return
-        path = dialog.selectedFiles()[0]
         try:
             with open(path, "rb") as f:
                 blob = f.read(4 * 1024 * 1024)
@@ -11413,10 +11421,10 @@ class FirmwareFlasher(BasicEditor):
             self.lbl_package.setText("")
             QMessageBox.warning(None, tr("Flasher", "Firmware file"), str(e))
         else:
-            self.txt_file.setText(path)
+            self.txt_file.setText(os.path.basename(path) if ON_WEB else path)
             self.lbl_package.setText(tr("Flasher", "Firmware {} ({} KB)").format(
                 self._pkg_version(self.package), self.package["size"] // 1024))
-            self.log("Selected {}".format(path))
+            self.log("Selected {}".format(os.path.basename(path) if ON_WEB else path))
         self._refresh_status()
 
     @staticmethod
@@ -11457,21 +11465,35 @@ class FirmwareFlasher(BasicEditor):
             if self.chk_keep.isChecked():
                 msg += "\n\n" + tr("Flasher", "Your settings are backed up first and restored "
                                               "afterwards.")
+                if ON_WEB:
+                    msg += " " + tr("Flasher", "A copy of the backup is put in your downloads.")
             else:
                 msg += "\n\n" + tr("Flasher", "Your settings will NOT be backed up.")
         msg += "\n\n" + tr("Flasher", "Don't unplug the keyboard until this finishes. If the update "
                                       "is interrupted, plug it back in and it will come back in "
                                       "update mode.")
-        if QMessageBox.question(None, tr("Flasher", "Firmware update"), msg,
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
+        if ON_WEB:
+            msg += "\n\n" + tr("Flasher", "The keyboard restarts during the update. Each time, the "
+                                          "browser may ask you to choose it again: follow what the "
+                                          "page says, and keep this tab open.")
+        ask_question(None, tr("Flasher", "Firmware update"), msg, QMessageBox.Yes | QMessageBox.No,
+                     lambda answer: self._start(mode, pkg, restore_path) if answer == QMessageBox.Yes else None,
+                     default=QMessageBox.No)
 
+    def _start(self, mode, pkg, restore_path):
+        if self.running or self.main.ui_lock_count > 0:
+            return
         self.running = True
         self.progress.setValue(0)
         self.btn_update.setEnabled(False)
         self.btn_select.setEnabled(False)
         self.main.lock_ui()
         keep = self.chk_keep.isChecked()
+        if ON_WEB:
+            self._web_percent = -1
+            web_dialogs._to_page({"do": "fw", "show": True, "pct": 0, "text": "Starting..."})
+            QTimer.singleShot(300, lambda: self._run(mode, pkg, keep, restore_path))
+            return
         try:
             threading.Thread(target=self._run, args=(mode, pkg, keep, restore_path), daemon=True).start()
         except Exception as e:
@@ -11492,6 +11514,18 @@ class FirmwareFlasher(BasicEditor):
 
     # ---- Worker (background thread) ------------------------------------------------------
 
+    def _web_device(self, to, what):
+        """(in the browser) has the page take up the keyboard again after it restarted: in update
+        mode (to="boot") or running its firmware (to="app")"""
+        from hidproxy import web_switch
+        self.log_signal.emit("Waiting for {}...".format(what))
+        desc = web_switch(to, WAIT_WEB_S)
+        if desc is None:
+            raise upd.UpdateError(
+                "Timed out waiting for {}. Reload this page and connect the keyboard again: if it "
+                "is still in update mode, choose it and run the update once more.".format(what))
+        return desc
+
     def _wait_for(self, finder, seconds, what):
         self.log_signal.emit("Waiting for {}...".format(what))
         deadline = time.monotonic() + seconds
@@ -11508,6 +11542,8 @@ class FirmwareFlasher(BasicEditor):
     def _wait_gone(self, finder, seconds):
         """Wait until the device finder no longer matches anything. Returns
         False if it was still there when the time ran out."""
+        if ON_WEB:
+            return True     # (the page waits for it to go before it looks for it again)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             try:
@@ -11524,7 +11560,10 @@ class FirmwareFlasher(BasicEditor):
         interface, so the app's reconnect afterwards doesn't land on a keyboard
         that is still starting up."""
         from protocol.keyboard_comm import Keyboard
-        desc = self._wait_for(lambda ds: _keyboard_desc(ds, serial), WAIT_KEYBOARD_S, what)
+        if ON_WEB:
+            desc = self._web_device("app", what)
+        else:
+            desc = self._wait_for(lambda ds: _keyboard_desc(ds, serial), WAIT_KEYBOARD_S, what)
         deadline = time.monotonic() + WAIT_ANSWER_S
         memory_failed = False
         while time.monotonic() < deadline:
@@ -11547,7 +11586,8 @@ class FirmwareFlasher(BasicEditor):
                 except Exception:
                     pass
             time.sleep(0.5)
-            desc = _keyboard_desc(list(hid.enumerate()), serial) or desc
+            if not ON_WEB:
+                desc = _keyboard_desc(list(hid.enumerate()), serial) or desc
         if memory_failed:
             raise upd.UpdateError(
                 "The keyboard restarted but cannot read its settings memory. Unplug the "
@@ -11576,15 +11616,22 @@ class FirmwareFlasher(BasicEditor):
                     clone_io.save_file(path, blob, info)
                     clone_io.prune_backups(serial)
                     backup = (path, blob, info["layout_version"])
-                    log("Settings saved to {}".format(path))
+                    if ON_WEB:
+                        web_dialogs.download(path)
+                        log("Settings backed up: {} is in your downloads".format(os.path.basename(path)))
+                    else:
+                        log("Settings saved to {}".format(path))
                 log("Restarting the keyboard in update mode...")
                 r = kb.enter_update_mode()
                 if r == "busy":
                     raise upd.UpdateError("A loop is recording. Stop it and try again.")
                 if r != "ok":
                     raise upd.UpdateError("The keyboard did not accept the update request.")
-                desc = self._wait_for(lambda ds: upd.find_bootloader(ds, serial), WAIT_BOOTLOADER_S,
-                                      "the keyboard to enter update mode")
+                if ON_WEB:
+                    desc = self._web_device("boot", "the keyboard to enter update mode")
+                else:
+                    desc = self._wait_for(lambda ds: upd.find_bootloader(ds, serial), WAIT_BOOTLOADER_S,
+                                          "the keyboard to enter update mode")
                 opened = hid.device()
                 opened.open_path(desc["path"])
                 dev = opened
@@ -11620,7 +11667,10 @@ class FirmwareFlasher(BasicEditor):
         except Exception as e:
             logging.exception("firmware update failed")
             msg = str(e) or e.__class__.__name__
-            if backup:
+            if backup and ON_WEB:
+                msg += "\n\nYour settings backup is in your downloads ({}). Put it back with " \
+                       "File > Load keyboard clone.".format(os.path.basename(backup[0]))
+            elif backup:
                 msg += "\n\nYour settings backup is saved at:\n{}".format(backup[0])
             self.done_signal.emit(False, msg)
         finally:
@@ -11674,11 +11724,19 @@ class FirmwareFlasher(BasicEditor):
 
     def _on_log(self, line):
         self.log(line)
+        if ON_WEB and self.running:
+            web_dialogs._to_page({"do": "fw", "text": line})
 
     def _on_progress(self, f):
         self.progress.setValue(int(max(0.0, min(1.0, f)) * 1000))
+        percent = int(max(0.0, min(1.0, f)) * 100)
+        if ON_WEB and self.running and percent != self._web_percent:
+            self._web_percent = percent
+            web_dialogs._to_page({"do": "fw", "pct": percent})
 
     def _on_done(self, ok, msg):
+        if ON_WEB:
+            web_dialogs._to_page({"do": "fw", "show": False})
         self.running = False
         self.log(msg)
         self.btn_select.setEnabled(True)
@@ -46550,20 +46608,50 @@ if sys.platform == "emscripten":
 
     import vialglue
     import json
+    import time
+
+    # The link to the page was built for the keyboard's 32-byte reports. The keyboard in update
+    # mode uses 64-byte ones, so those go round it: out as text (by the road the page's progress
+    # bar uses), in as two 32-byte halves, which the page hands over one after the other.
 
     class hiddevice:
 
         def open_path(self, path):
             print("opening {}...".format(path))
 
+        def close(self):
+            pass        # the page holds the device
+
         def write(self, data):
+            if len(data) == 65:
+                vialglue.notify_progress(-1, "msw-hid:" + bytes(data[1:]).hex())
+                return 65
             return vialglue.write_device(data)
 
         def read(self, length, timeout_ms=0):
             # The page queues every report the device sends; this takes the
             # next one, waiting up to timeout_ms (empty on timeout), like a
             # desktop HID read.
-            return vialglue.read_device(int(timeout_ms))
+            data = vialglue.read_device(int(timeout_ms))
+            if length > 32 and data:
+                rest = vialglue.read_device(1000)       # (the page has it ready)
+                return data + rest if rest else b""
+            return data
+
+    def web_switch(to, seconds=180):
+        """The keyboard is restarting as something else: asks the page to let go of the device it
+        holds and take up the keyboard in update mode (to="boot") or running its firmware
+        (to="app"). The browser may want the user to pick the device again, so this can take a
+        while. Waits, and returns the new device's description, or None if there is none."""
+        seen = json.loads(vialglue.get_device_desc()).get("gen", 0)
+        vialglue.notify_progress(-1, "msw-hid-switch:" + to)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            desc = json.loads(vialglue.get_device_desc())
+            if desc.get("gen", 0) != seen:
+                return None if desc.get("gone") else desc
+        return None
 
 
     class hid:
@@ -46573,8 +46661,10 @@ if sys.platform == "emscripten":
             from util import hid_send
 
             desc = json.loads(vialglue.get_device_desc())
-            if desc.get("demo"):
-                return []  # "just looking around": no real keyboard
+            if desc.get("demo") or desc.get("gone"):
+                return []  # "just looking around": no real keyboard (or it went and did not come back)
+            if desc.get("usage") == 0x55:
+                return [desc]   # the keyboard in update mode: the page says so, and it would not answer the questions below
             # WebHID does not expose the vendor/product IDs discovery keys on, so
             # probe the device with a keyboard-ID request and, if it answers
             # with a valid ID, stamp the MIDIswitch VID/PID into the descriptor.
@@ -178562,15 +178652,22 @@ def file_saved(path):
     browser as a download; on the desktop there is nothing more to do."""
     if not ON_WEB or not str(path).startswith(_WEB_FILES + "/out/"):
         return
+    import os
+    download(path)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def download(path):
+    """(web only) Hands a copy of a file in the app's private file space to the browser as a
+    download."""
     import base64
     import os
     with open(path, "rb") as handle:
         data = handle.read()
     _to_page({"do": "save", "name": os.path.basename(path), "data": base64.b64encode(data).decode("ascii")})
-    try:
-        os.remove(path)
-    except OSError:
-        pass
 # SPDX-License-Identifier: GPL-2.0-or-later
 import os
 
