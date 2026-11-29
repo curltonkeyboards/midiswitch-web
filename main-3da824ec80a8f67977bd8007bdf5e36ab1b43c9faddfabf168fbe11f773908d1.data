@@ -243771,13 +243771,14 @@ bubble opens that tab on its own (see MainWindow.open_group); the page's
 Home button comes back."""
 
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QScrollArea, QFrame
 
 from util import tr
 
 TILE_WIDTH = 250
 TILE_HEIGHT = 112
-COLUMNS = 4
+COLUMNS = 4         # at most: fewer in a narrow window (see HomePage.columns_that_fit)
+SPACING = 16
 
 
 class HomeTile(QPushButton):
@@ -243825,8 +243826,10 @@ class HomePage(QWidget):
         self.heading.setStyleSheet("QLabel { font-size: 16pt; font-weight: bold; }")
 
         self.grid = QGridLayout()
-        self.grid.setSpacing(16)
+        self.grid.setSpacing(SPACING)
         self.tiles = {}     # name -> HomeTile
+        self._order = []    # the names of the tiles showing, in order
+        self._columns = COLUMNS
 
         grid_row = QHBoxLayout()
         grid_row.addStretch(1)
@@ -243839,7 +243842,44 @@ class HomePage(QWidget):
         layout.addSpacing(24)
         layout.addLayout(grid_row)
         layout.addStretch(2)
-        self.setLayout(layout)
+
+        # The tiles sit in a scrolling area, so a window too small for all of them (a narrow browser
+        # window, on the web) shows fewer to a row and scrolls, where it used to draw them over each other.
+        self.content = QWidget()
+        self.content.setLayout(layout)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # (see-through, and the page inside it too: the themes give a scrolling area a panel of its own colour)
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; } "
+                                  "QScrollArea > QWidget > QWidget { background: transparent; }")
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.content.setAutoFillBackground(False)
+        self.scroll.setWidget(self.content)
+
+        outer = QVBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.scroll)
+        self.setLayout(outer)
+
+    def columns_that_fit(self):
+        """How many tiles go side by side in the width there is (1 to COLUMNS)."""
+        margins = self.content.layout().contentsMargins()
+        room = self.scroll.viewport().width() - margins.left() - margins.right()
+        return max(1, min(COLUMNS, (room + SPACING) // (TILE_WIDTH + SPACING)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.columns_that_fit() != self._columns:
+            self._place_tiles()
+
+    def _place_tiles(self):
+        self._columns = self.columns_that_fit()
+        for name in self._order:
+            self.grid.removeWidget(self.tiles[name])
+        for position, name in enumerate(self._order):
+            self.grid.addWidget(self.tiles[name], position // self._columns, position % self._columns)
 
     def set_tiles(self, tiles):
         """tiles: (name, description) for every tab that has something to
@@ -243854,6 +243894,7 @@ class HomePage(QWidget):
         for tile in self.tiles.values():
             self.grid.removeWidget(tile)
             tile.hide()
+        self._order = []
 
         for position, (name, description) in enumerate(tiles):
             tile = self.tiles.get(name)
@@ -243862,8 +243903,10 @@ class HomePage(QWidget):
                 tile.clicked.connect(lambda checked=False, name=name: self.group_chosen.emit(name))
                 self.tiles[name] = tile
             tile.set_description(description)
-            self.grid.addWidget(tile, position // COLUMNS, position % COLUMNS)
             tile.show()
+
+        self._order = wanted
+        self._place_tiles()
 from PyQt5.QtCore import pyqtSignal
 
 from keycodes.keycodes import Keycode
