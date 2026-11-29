@@ -148,6 +148,30 @@ body {
     justify-content: center;
     align-items: center;
 }
+#file_ask {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
+    background-color: rgba(0, 0, 0, 0.5);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+#file_ask_inner {
+    background-color: #454545;
+    color: white;
+    padding: 1em 2em;
+    border-radius: 1em;
+    text-align: center;
+}
+#file_ask button {
+    font: inherit;
+    padding: 0.5em 1.2em;
+    margin: 0 0.3em;
+    border: none;
+    border-radius: 0.6em;
+    cursor: pointer;
+}
 #unlock_status {
     width: 90%;
     height: 2em;
@@ -182,7 +206,7 @@ body {
         <div id="landing_progress"><div id="landing_progress_fill"></div></div>
         <p id="landing_status"></p>
     </div>
-    <div id="version">5e2d4e6952939e3f91ef474289b2ca1e78bb87ab</div>
+    <div id="version">a9f300b00f93b0d8deb92cbb32156bf5197fddf6</div>
 </div>
 
 <div id="unlock" style="display:none">
@@ -192,6 +216,13 @@ body {
         <p>Press and hold the following keys until the progress bar below fills up:</p>
         <p><img id="unlock_img"></p>
         <p><progress id="unlock_status" value="0" max="1"></progress></p>
+    </div>
+</div>
+
+<div id="file_ask" style="display:none">
+    <div id="file_ask_inner">
+        <p>Choose the file to open.</p>
+        <p><button id="file_choose">Choose a file...</button> <button id="file_cancel">Cancel</button></p>
     </div>
 </div>
 
@@ -265,11 +296,87 @@ body {
             });
             setTimeout(function() { window.dispatchEvent(new Event("resize")); }, 2000);
         } else if (e.data.cmd == "progress") {
-            set_progress(e.data.percent, e.data.text);
+            // (the app's requests about files come by the same road: see web_dialogs.py)
+            if ((e.data.text || "").indexOf("msw-file:") === 0) {
+                file_request(JSON.parse(e.data.text.slice(9)));
+            } else {
+                set_progress(e.data.percent, e.data.text);
+            }
         } else if (e.data.cmd == "notify_alive") {
             engine_alive();
         } else if (e.data.cmd == "fatal_error") {
             alert(e.data.msg);
+        }
+    }
+
+    // ---- files ----
+    // The app cannot see the computer's folders. To open a file it asks the page, which shows the
+    // browser's own file box and sends what was chosen to the app in pieces; to save one, the app
+    // hands the page the contents and the page gives them to the browser as a download.
+    function to_app(code) {
+        PThread.runningWorkers[0].postMessage({cmd: "py", payload: "import web_dialogs;web_dialogs." + code});
+    }
+
+    function to_base64(bytes) {
+        var text = "";
+        for (var i = 0; i < bytes.length; i += 8192) {
+            text += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        }
+        return btoa(text);
+    }
+
+    async function send_files(id, files) {
+        var names = [], total = 0;
+        try {
+            for (var n = 0; n < files.length; ++n) {
+                total += files[n].size;
+                if (total > 32 * 1024 * 1024) throw new Error("That is too large to open here (32 MB at most).");
+                var bytes = new Uint8Array(await files[n].arrayBuffer());
+                for (var at = 0; at < bytes.length; at += 60000) {      // (a multiple of 3: whole base64 groups)
+                    to_app("_file_part(" + id + "," + n + ",\"" + to_base64(bytes.subarray(at, at + 60000)) + "\")");
+                }
+                names.push('"' + encodeURIComponent(files[n].name) + '"');
+            }
+        } catch (problem) {
+            names = [];
+            alert(problem.message || String(problem));
+        }
+        to_app("_files_done(" + id + ",[" + names.join(",") + "])");
+    }
+
+    function file_request(request) {
+        if (request.do == "save") {
+            var raw = atob(request.data), bytes = new Uint8Array(raw.length);
+            for (var i = 0; i < raw.length; ++i) bytes[i] = raw.charCodeAt(i);
+            var link = document.createElement("a");
+            link.href = URL.createObjectURL(new Blob([bytes], {type: "application/octet-stream"}));
+            link.download = request.name;
+            document.body.appendChild(link);
+            link.click();
+            setTimeout(function() { URL.revokeObjectURL(link.href); link.remove(); }, 60000);
+        } else if (request.do == "open") {
+            var input = document.createElement("input"), ask = document.getElementById("file_ask");
+            input.type = "file";
+            input.accept = request.accept;
+            input.multiple = request.multiple;
+            var answered = false;
+            function answer(files) {
+                if (answered) return;
+                answered = true;
+                ask.style.display = "none";
+                send_files(request.id, files);
+            }
+            input.onchange = function() { answer(Array.from(input.files)); };
+            input.addEventListener("cancel", function() { answer([]); });
+            // The browser only opens its file box in answer to a click. Straight after the click
+            // in the app that still counts; if it no longer does, ask for one more click here.
+            if (navigator.userActivation && !navigator.userActivation.isActive) {
+                document.getElementById("file_choose").onclick = function() { input.click(); };
+                document.getElementById("file_cancel").onclick = function() { answer([]); };
+                ask.style.display = "";
+            } else {
+                input.click();
+            }
         }
     }
 
@@ -449,6 +556,6 @@ body {
     };
 </script>
 
-<script src="main-a2d624643a072e4917eaeb058ffe3cbe1452d79d2c5031fc1c58abcf748c75c9.js"></script>
+<script src="main-941197011ac0d89e990b80c717e11db3f3be4ebb5fb023474e480c8da5f76f5e.js"></script>
 
 </body>

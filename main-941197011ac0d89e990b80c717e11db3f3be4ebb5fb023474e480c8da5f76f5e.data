@@ -16751,7 +16751,7 @@ from PyQt5.QtWidgets import (QWidget, QPushButton, QHBoxLayout, QVBoxLayout, QSi
 
 from editor.basic_editor import BasicEditor
 from util import tr, set_hid_transfer_active
-from web_dialogs import ask_question, ask_number
+from web_dialogs import ask_question, ask_number, ask_open_files, save_file_path, file_saved
 from vial_device import VialKeyboard
 import math
 
@@ -18310,9 +18310,7 @@ class LoopManager(BasicEditor):
                 filter_str = "Loop Files (*.loop);;All Files (*)"
                 default_name = "all_loops.loop"
 
-            filename, _ = QFileDialog.getSaveFileName(
-                None, "Save All Loops", default_name, filter_str
-            )
+            filename = save_file_path(None, "Save All Loops", default_name, filter_str)
 
             if not filename:
                 return
@@ -18412,6 +18410,7 @@ class LoopManager(BasicEditor):
                 if midi_data:
                     with open(filename, 'wb') as f:
                         f.write(midi_data)
+                    file_saved(filename)
                     logger.info(f"Successfully saved MIDI file: {filename}")
                     self.save_progress_label.setText(f"Saved all loops to {os.path.basename(filename)}")
                 else:
@@ -18480,6 +18479,7 @@ class LoopManager(BasicEditor):
 
                 with open(filename, 'wb') as f:
                     f.write(combined_data)
+                file_saved(filename)
 
                 logger.info(f"Successfully saved .loop file: {filename} ({len(combined_data)} total bytes)")
                 self.save_progress_label.setText(f"Saved all loops to {os.path.basename(filename)}")
@@ -18791,11 +18791,13 @@ class LoopManager(BasicEditor):
 
     def on_browse_files(self):
         """Browse for loop/MIDI files to load"""
-        filenames, _ = QFileDialog.getOpenFileNames(
-            None, "Select Loop or MIDI Files", "",
-            "All Supported (*.loop *.mid *.midi);;Loop Files (*.loop);;MIDI Files (*.mid *.midi);;All Files (*)"
-        )
+        ask_open_files(
+            None, "Select Loop or MIDI Files",
+            "All Supported (*.loop *.mid *.midi);;Loop Files (*.loop);;MIDI Files (*.mid *.midi);;All Files (*)",
+            self._add_files)
 
+    def _add_files(self, filenames):
+        """Put the chosen files in the list"""
         for filename in filenames:
             # Check if already in list
             found = False
@@ -19702,9 +19704,7 @@ class LoopManager(BasicEditor):
                         default_name = f"loop{macro_num}_{bpm}.loop"
 
                     # Prompt for filename with BPM included
-                    filename, _ = QFileDialog.getSaveFileName(
-                        None, f"Save Loop {macro_num} ({bpm} BPM)", default_name, filter_str
-                    )
+                    filename = save_file_path(None, f"Save Loop {macro_num} ({bpm} BPM)", default_name, filter_str)
 
                     if not filename:
                         # User cancelled
@@ -19731,6 +19731,7 @@ class LoopManager(BasicEditor):
                             if midi_data:
                                 with open(filename, 'wb') as f:
                                     f.write(midi_data)
+                                file_saved(filename)
                                 logger.info(f"Successfully saved MIDI file: {filename}")
                                 self.save_progress_label.setText(f"Saved to {os.path.basename(filename)}")
                                 self.save_progress_bar.setValue(100)
@@ -19745,6 +19746,7 @@ class LoopManager(BasicEditor):
                         # Save as .loop file (raw data)
                         with open(filename, 'wb') as f:
                             f.write(received_data)
+                        file_saved(filename)
 
                         logger.info(f"Successfully saved loop file: {filename}")
                         self.save_progress_label.setText(f"Saved to {os.path.basename(filename)}")
@@ -26647,6 +26649,7 @@ its true pitch. This tab switches that on, picks the tuning and holds the four
 tunings of the user's own."""
 
 import math
+import os
 import re
 
 from PyQt5.QtCore import Qt, QRectF, QSize
@@ -26666,7 +26669,7 @@ from microtonal import (microtonal, BUILTIN_NAMES, FIRST_MIDI_NOTE, ROWS, COLS,
                         smart_layouts, how_to_play, LAYOUT_CELLS, SHARP_NAMES, notes_of_scale,
                         scale_from_notes)
 from util import tr
-from web_dialogs import run_dialog
+from web_dialogs import run_dialog, ask_open_file, save_file_path, file_saved, ON_WEB
 from vial_device import VialKeyboard
 from widgets.toggle_switch import ToggleSwitch
 
@@ -27150,7 +27153,7 @@ class MicrotonalPage(QbPage):
             self._file_note(_t("This tuning is empty: there is nothing to export."), problem=True)
             return
         name = self._viewed_name()
-        path, _ = QFileDialog.getSaveFileName(self, title, name + suffix, pattern)
+        path = save_file_path(self, title, name + suffix, pattern)
         if not path:
             return
         if not path.lower().endswith(suffix):
@@ -27158,10 +27161,12 @@ class MicrotonalPage(QbPage):
         try:
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(make_text(name, scale))
+            file_saved(path)
         except OSError as problem:
             self._file_note(_t("Could not write the file: {}").format(problem), problem=True)
             return
-        self._file_note(_t("Saved {}.").format(path))
+        self._file_note(_t("Saved {} to your downloads.").format(os.path.basename(path)) if ON_WEB
+                        else _t("Saved {}.").format(path))
 
     def _on_export_preset(self):
         chosen = microtonal().layout(self._viewed())
@@ -27174,9 +27179,11 @@ class MicrotonalPage(QbPage):
     def _on_import_preset(self):
         if self.app_config is None or self._current_slot() is None:
             return
-        path, _ = QFileDialog.getOpenFileName(self, _t("Import microtonal preset"), "",
-                                              _t("Microtonal presets (*.mswtuning);;All files (*)"))
-        if not path:
+        ask_open_file(self, _t("Import microtonal preset"),
+                      _t("Microtonal presets (*.mswtuning);;All files (*)"), self._import_preset_from)
+
+    def _import_preset_from(self, path):
+        if self.app_config is None or self._current_slot() is None:
             return
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -27193,9 +27200,11 @@ class MicrotonalPage(QbPage):
     def _on_import(self):
         if self.app_config is None or self._current_slot() is None:
             return
-        path, _ = QFileDialog.getOpenFileName(self, _t("Import Scala file"), "",
-                                              _t("Scala tuning files (*.scl);;All files (*)"))
-        if not path:
+        ask_open_file(self, _t("Import Scala file"),
+                      _t("Scala tuning files (*.scl);;All files (*)"), self._import_scala_from)
+
+    def _import_scala_from(self, path):
+        if self.app_config is None or self._current_slot() is None:
             return
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -27206,7 +27215,7 @@ class MicrotonalPage(QbPage):
             return
         if self._save_scale(scale):
             name = re.sub(r"\s+", " ", description).strip()
-            self._slot_note(_t("Loaded \"{}\": {}.").format(name or path, describe_scale(scale)))
+            self._slot_note(_t("Loaded \"{}\": {}.").format(name or os.path.basename(path), describe_scale(scale)))
 
     # ---- the layouts ------------------------------------------------------------------
 
@@ -59370,6 +59379,7 @@ from editor.combo_keys import ComboKeys
 from protocol.keyboard_comm import ProtocolError
 from protocol.clone_migrations import CloneMigrationError, can_migrate, migrate_clone
 from editor.keymap_editor import KeymapEditor
+from web_dialogs import ON_WEB, ask_open_file, save_file_path, file_saved, ask_question
 from editor.trigger_settings import TriggerSettingsTab
 from editor.dks_settings import DKSSettingsTab
 from editor.toggle_settings import ToggleSettingsTab
@@ -59794,6 +59804,14 @@ class MainWindow(QMainWindow):
             self.show_debug_act.setChecked(DebugWindows.visible())
             self.show_debug_act.toggled.connect(DebugWindows.set_visible)
             file_menu.addAction(self.show_debug_act)
+        else:
+            # in the browser: opening comes from the browser's file box, saving is a download
+            file_menu = self.menuBar().addMenu(tr("Menu", "File"))
+            file_menu.addAction(layout_load_act)
+            file_menu.addAction(layout_save_act)
+            file_menu.addSeparator()
+            file_menu.addAction(clone_load_act)
+            file_menu.addAction(clone_save_act)
 
         if sys.platform != "emscripten":
             self.theme_menu = self.menuBar().addMenu(tr("Menu", "Theme"))
@@ -59830,13 +59848,12 @@ class MainWindow(QMainWindow):
                                 tr("MainWindow", "Connect a keyboard before loading a layout."))
             return
 
-        dialog = QFileDialog()
-        dialog.setDefaultSuffix("vil")
-        dialog.setAcceptMode(QFileDialog.AcceptOpen)
-        dialog.setNameFilters(["SwitchStation layout (*.vil)"])
-        if dialog.exec_() == QDialog.Accepted:
+        def load(path):
             try:
-                with open(dialog.selectedFiles()[0], "rb") as inf:
+                # (in the browser the file is chosen a moment later: the keyboard may have gone)
+                if not isinstance(self.autorefresh.current_device, VialKeyboard):
+                    raise RuntimeError(tr("MainWindow", "the keyboard is no longer connected"))
+                with open(path, "rb") as inf:
                     data = inf.read()
                 self.keymap_editor.restore_layout(data, after=self.rebuild)
             except Exception as e:
@@ -59845,6 +59862,8 @@ class MainWindow(QMainWindow):
                 logging.exception("Failed to load layout")
                 QMessageBox.critical(self, "Load failed",
                                      tr("MainWindow", "Could not load this layout file:\n{}").format(e))
+
+        ask_open_file(self, tr("MainWindow", "Load saved layout"), "SwitchStation layout (*.vil)", load)
 
     def on_layout_save(self):
         # Guard: there is only a layout to save with a keyboard connected (not
@@ -59857,11 +59876,7 @@ class MainWindow(QMainWindow):
                                 tr("MainWindow", "Connect a keyboard before saving its layout."))
             return
 
-        dialog = QFileDialog()
-        dialog.setDefaultSuffix("vil")
-        dialog.setAcceptMode(QFileDialog.AcceptSave)
-        dialog.setNameFilters(["SwitchStation layout (*.vil)"])
-        if dialog.exec_() == QDialog.Accepted:
+        def save(path):
             try:
                 # the keyboard may have gone while the file dialog was open
                 if not isinstance(self.autorefresh.current_device, VialKeyboard):
@@ -59869,12 +59884,18 @@ class MainWindow(QMainWindow):
                 # everything to write is ready before the file is touched, so a
                 # failure never leaves an existing file emptied
                 data = self.keymap_editor.save_layout()
-                with open(dialog.selectedFiles()[0], "wb") as outf:
+                with open(path, "wb") as outf:
                     outf.write(data)
+                file_saved(path)
             except Exception as e:
                 logging.exception("Failed to save layout")
                 QMessageBox.critical(self, "Save failed",
                                      tr("MainWindow", "Could not save the layout:\n{}").format(e))
+
+        path = save_file_path(self, tr("MainWindow", "Save current layout"), "layout.vil",
+                              "SwitchStation layout (*.vil)")
+        if path:
+            save(path)
 
     # ------------------------------------------------------------------
     # Keyboard clone: save / restore the keyboard's complete settings image.
@@ -59902,77 +59923,88 @@ class MainWindow(QMainWindow):
             return None, None
         return keyboard, info
 
-    def on_clone_save(self):
-        keyboard, info = self._clone_get_keyboard_or_warn()
-        if keyboard is None:
-            return
+    def _clone_transfer(self, title, label, size, step, on_end):
+        """Runs a clone transfer with its progress box. step(addr) moves one chunk and returns the
+        address after it, or None if the chunk failed. When it is over (finished, cancelled or
+        failed) on_end(cancelled, failed_addr) is called, failed_addr being None unless a chunk
+        failed.
 
-        dialog = QFileDialog()
-        dialog.setDefaultSuffix("kbclone")
-        dialog.setAcceptMode(QFileDialog.AcceptSave)
-        dialog.setNameFilters(["Keyboard clone (*.kbclone)"])
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        path = dialog.selectedFiles()[0]
+        On the desktop the chunk loop runs on a BACKGROUND thread (HID access is serialized
+        by hid_lock_for) while the GUI thread only pumps events and updates
+        the progress bar. Running the transfer synchronously on the GUI
+        thread froze the whole app for its duration — each chunk's HID read
+        can block up to 500 ms × retries — and a frozen app stops draining
+        the keyboard's USB endpoints while it is trying to send
+        mid-transfer (and used to wedge the keyboard when keys were pressed).
 
+        In the browser nothing may wait, so the chunks are done a few at a time from a timer and
+        this returns at once."""
         from PyQt5.QtWidgets import QApplication, QProgressDialog
         from util import set_hid_transfer_active
+        import threading
 
-        size = info["eeprom_size"]
-        chunk_size = info["chunk_size"]
-        blob = bytearray()
-
-        progress = QProgressDialog(tr("MainWindow", "Reading keyboard memory..."),
-                                   tr("MainWindow", "Cancel"), 0, size, self)
-        progress.setWindowTitle(tr("MainWindow", "Save Keyboard Clone"))
+        progress = QProgressDialog(label, tr("MainWindow", "Cancel"), 0, size, self)
+        progress.setWindowTitle(title)
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+
+        state = {"addr": 0, "done": False, "canceled": False, "failed_addr": None}
+
+        def chunks(until=None):
+            """the chunk loop; with `until`, stops at that time.time() to be carried on later"""
+            try:
+                while state["addr"] < size:
+                    if state["canceled"]:
+                        break
+                    after = step(state["addr"])
+                    if after is None:
+                        state["failed_addr"] = state["addr"]
+                        break
+                    state["addr"] = after
+                    if until is not None and time.time() >= until:
+                        return
+            except Exception:
+                logging.exception("Clone transfer failed")
+                state["failed_addr"] = state["addr"]
+            state["done"] = True
+
+        def over():
+            self._clone_transfer_running = False
+            set_hid_transfer_active(False)
+            self.unlock_ui()
+            progress.close()
 
         # The live pollers (matrix/velocity) share the HID handle; make them
         # stand down for the duration of the bulk transfer.
-        #
-        # The chunk loop runs on a BACKGROUND thread (HID access is serialized
-        # by hid_lock_for) while the GUI thread only pumps events and updates
-        # the progress bar. Running the transfer synchronously on the GUI
-        # thread froze the whole app for its duration — each chunk's HID read
-        # can block up to 500 ms × retries — and a frozen app stops draining
-        # the keyboard's USB endpoints while it is trying to send
-        # mid-transfer.
-        import threading
-        import time
-        state = {"addr": 0, "done": False, "canceled": False, "failed_addr": None}
-
-        def read_worker():
-            try:
-                addr = 0
-                while addr < size:
-                    if state["canceled"]:
-                        return
-                    length = min(chunk_size, size - addr)
-                    data = None
-                    for _ in range(3):  # per-chunk retry on top of the HID-level retries
-                        data = keyboard.clone_read_chunk(addr, length)
-                        if data is not None:
-                            break
-                    if data is None:
-                        state["failed_addr"] = addr
-                        return
-                    blob.extend(data)
-                    addr += length
-                    state["addr"] = addr
-            except Exception:
-                logging.exception("Clone read worker failed")
-                state["failed_addr"] = state["addr"]
-            finally:
-                state["done"] = True
-
         set_hid_transfer_active(True)
         # Ignore device add/remove events until the transfer is over: a refresh
         # would close the HID handle while the worker thread is reading it.
         self.lock_ui()
         self._clone_transfer_running = True     # the window cannot be closed meanwhile
+
+        if ON_WEB:
+            progress.canceled.connect(lambda: state.__setitem__("canceled", True))
+            progress.show()
+            timer = QTimer(self)
+
+            def tick():
+                chunks(until=time.time() + 0.04)
+                progress.setValue(state["addr"])
+                if state["done"]:
+                    timer.stop()
+                    timer.deleteLater()
+                    canceled = state["canceled"]    # (closing the progress box counts as its Cancel)
+                    over()
+                    on_end(canceled, state["failed_addr"])
+
+            timer.timeout.connect(tick)
+            timer.start(15)
+            return
+
         try:
-            worker = threading.Thread(target=read_worker, daemon=True)
+            worker = threading.Thread(target=chunks, daemon=True)
             worker.start()
             while not state["done"]:
                 if progress.wasCanceled():
@@ -59981,54 +60013,83 @@ class MainWindow(QMainWindow):
                 QApplication.processEvents()
                 time.sleep(0.01)
             worker.join()
+            canceled = state["canceled"]
         finally:
-            self._clone_transfer_running = False
-            set_hid_transfer_active(False)
-            self.unlock_ui()
-            progress.close()
+            over()
+        on_end(canceled, state["failed_addr"])
 
-        if state["canceled"]:
-            return  # nothing was written to the device or to disk
-        if state["failed_addr"] is not None:
-            QMessageBox.critical(self, "Save failed",
-                                 tr("MainWindow", "Failed to read keyboard memory at address {}.\n"
-                                                  "No file was written.").format(state["failed_addr"]))
+    def on_clone_save(self):
+        keyboard, info = self._clone_get_keyboard_or_warn()
+        if keyboard is None:
             return
+        path = save_file_path(self, tr("MainWindow", "Save Keyboard Clone"), "keyboard.kbclone",
+                              "Keyboard clone (*.kbclone)")
+        if path:
+            self._clone_save_to(path, keyboard, info)
 
-        clone = {
-            "magic": self.CLONE_FILE_MAGIC,
-            "file_version": 1,
-            "eeprom_layout_version": info["layout_version"],
-            "eeprom_size": size,
-            "firmware_version": list(info["fw_version"]),
-            "data": base64.b64encode(bytes(blob)).decode("ascii"),
-        }
-        try:
-            with open(path, "w", encoding="utf-8") as outf:
-                json.dump(clone, outf)
-        except OSError as e:
-            logging.exception("Failed to write keyboard clone")
-            QMessageBox.critical(self, "Save failed",
-                                 tr("MainWindow", "Could not write the clone file:\n{}").format(e))
-            return
+    def _clone_save_to(self, path, keyboard, info):
+        size = info["eeprom_size"]
+        chunk_size = info["chunk_size"]
+        blob = bytearray()
 
-        QMessageBox.information(self, "Clone saved",
-                                tr("MainWindow", "Keyboard clone saved successfully."))
+        def read_chunk(addr):
+            length = min(chunk_size, size - addr)
+            for _ in range(3):  # per-chunk retry on top of the HID-level retries
+                data = keyboard.clone_read_chunk(addr, length)
+                if data is not None:
+                    blob.extend(data)
+                    return addr + length
+            return None
+
+        def read(canceled, failed_addr):
+            if canceled:
+                return  # nothing was written to the device or to disk
+            if failed_addr is not None:
+                QMessageBox.critical(self, "Save failed",
+                                     tr("MainWindow", "Failed to read keyboard memory at address {}.\n"
+                                                      "No file was written.").format(failed_addr))
+                return
+
+            clone = {
+                "magic": self.CLONE_FILE_MAGIC,
+                "file_version": 1,
+                "eeprom_layout_version": info["layout_version"],
+                "eeprom_size": size,
+                "firmware_version": list(info["fw_version"]),
+                "data": base64.b64encode(bytes(blob)).decode("ascii"),
+            }
+            try:
+                with open(path, "w", encoding="utf-8") as outf:
+                    json.dump(clone, outf)
+                file_saved(path)
+            except OSError as e:
+                logging.exception("Failed to write keyboard clone")
+                QMessageBox.critical(self, "Save failed",
+                                     tr("MainWindow", "Could not write the clone file:\n{}").format(e))
+                return
+
+            QMessageBox.information(
+                self, "Clone saved",
+                tr("MainWindow", "Keyboard clone saved to your downloads.") if ON_WEB
+                else tr("MainWindow", "Keyboard clone saved successfully."))
+
+        self._clone_transfer(tr("MainWindow", "Save Keyboard Clone"),
+                             tr("MainWindow", "Reading keyboard memory..."), size, read_chunk, read)
 
     def on_clone_load(self):
         keyboard, info = self._clone_get_keyboard_or_warn()
         if keyboard is None:
             return
 
-        dialog = QFileDialog()
-        dialog.setDefaultSuffix("kbclone")
-        dialog.setAcceptMode(QFileDialog.AcceptOpen)
-        dialog.setNameFilters(["Keyboard clone (*.kbclone)"])
-        if dialog.exec_() != QDialog.Accepted:
-            return
+        ask_open_file(self, tr("MainWindow", "Load Keyboard Clone"), "Keyboard clone (*.kbclone)",
+                      lambda path: self._clone_load_from(path, keyboard, info))
 
+    def _clone_load_from(self, path, keyboard, info):
+        if self.ui_lock_count > 0 or not isinstance(self.autorefresh.current_device, VialKeyboard) \
+                or self.autorefresh.current_device.keyboard is not keyboard:
+            return      # (in the browser the file is chosen a moment later: things may have changed)
         try:
-            with open(dialog.selectedFiles()[0], "r", encoding="utf-8") as inf:
+            with open(path, "r", encoding="utf-8") as inf:
                 clone = json.load(inf)
             if clone.get("magic") != self.CLONE_FILE_MAGIC:
                 raise ValueError("not a keyboard clone file")
@@ -60091,7 +60152,7 @@ class MainWindow(QMainWindow):
                 return
 
             summary = "\n".join("  • " + n for n in notes)
-            ret = QMessageBox.question(
+            ask_question(
                 self, "Convert older clone",
                 tr("MainWindow", "This clone was saved from an older firmware (EEPROM layout v{}; "
                                  "this keyboard uses v{}).\n\n"
@@ -60100,86 +60161,44 @@ class MainWindow(QMainWindow):
                                  "Everything else is carried across unchanged. The clone file "
                                  "itself is not modified.\n\n"
                                  "Convert and restore?").format(file_layout, device_layout, summary),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-            if ret != QMessageBox.Yes:
-                return
+                QMessageBox.Yes | QMessageBox.No,
+                lambda answer: self._clone_confirm_write(keyboard, info, blob) if answer == QMessageBox.Yes else None,
+                default=QMessageBox.Yes)
+            return
 
-        ret = QMessageBox.warning(
+        self._clone_confirm_write(keyboard, info, blob)
+
+    def _clone_confirm_write(self, keyboard, info, blob):
+        ask_question(
             self, "Load keyboard clone",
             tr("MainWindow", "This will overwrite ALL settings stored on the keyboard — layout, "
                              "MIDI settings, ThruLoop settings, per-key actuations, presets, "
                              "names, everything — with the contents of the clone file.\n\n"
                              "Do not disconnect the keyboard while the restore is running. "
                              "The keyboard will reboot when it finishes.\n\nContinue?"),
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if ret != QMessageBox.Yes:
-            return
+            QMessageBox.Yes | QMessageBox.No,
+            lambda answer: self._clone_write(keyboard, info, blob) if answer == QMessageBox.Yes else None,
+            icon=QMessageBox.Warning, default=QMessageBox.No)
 
-        from PyQt5.QtWidgets import QApplication, QProgressDialog
-        from util import set_hid_transfer_active
-
+    def _clone_write(self, keyboard, info, blob):
+        if self.ui_lock_count > 0 or not isinstance(self.autorefresh.current_device, VialKeyboard) \
+                or self.autorefresh.current_device.keyboard is not keyboard:
+            return      # (in the browser the answer comes a moment later: things may have changed)
         size = info["eeprom_size"]
         chunk_size = info["chunk_size"]
 
-        progress = QProgressDialog(tr("MainWindow", "Writing keyboard memory..."),
-                                   tr("MainWindow", "Cancel"), 0, size, self)
-        progress.setWindowTitle(tr("MainWindow", "Load Keyboard Clone"))
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
+        def write_chunk(addr):
+            length = min(chunk_size, size - addr)
+            for _ in range(3):  # per-chunk retry on top of the HID-level retries
+                if keyboard.clone_write_chunk(addr, blob[addr:addr + length]):
+                    return addr + length
+            return None
 
-        # Chunk loop on a background thread, GUI thread pumps — same rationale
-        # as the save path (a synchronous transfer froze the app, and a frozen
-        # app used to wedge the keyboard when keys were pressed mid-transfer).
-        import threading
-        import time
-        state = {"addr": 0, "done": False, "canceled": False, "failed_addr": None}
+        self._clone_transfer(tr("MainWindow", "Load Keyboard Clone"),
+                             tr("MainWindow", "Writing keyboard memory..."), size, write_chunk,
+                             lambda canceled, failed_addr: self._clone_written(keyboard, canceled, failed_addr))
 
-        def write_worker():
-            try:
-                addr = 0
-                while addr < size:
-                    if state["canceled"]:
-                        return
-                    length = min(chunk_size, size - addr)
-                    written = False
-                    for _ in range(3):  # per-chunk retry on top of the HID-level retries
-                        if keyboard.clone_write_chunk(addr, blob[addr:addr + length]):
-                            written = True
-                            break
-                    if not written:
-                        state["failed_addr"] = addr
-                        return
-                    addr += length
-                    state["addr"] = addr
-            except Exception:
-                logging.exception("Clone write worker failed")
-                state["failed_addr"] = state["addr"]
-            finally:
-                state["done"] = True
-
-        set_hid_transfer_active(True)
-        # Ignore device add/remove events until the transfer is over: a refresh
-        # would close the HID handle while the worker thread is reading it.
-        self.lock_ui()
-        self._clone_transfer_running = True     # the window cannot be closed meanwhile
-        try:
-            worker = threading.Thread(target=write_worker, daemon=True)
-            worker.start()
-            while not state["done"]:
-                if progress.wasCanceled():
-                    state["canceled"] = True
-                progress.setValue(state["addr"])
-                QApplication.processEvents()
-                time.sleep(0.01)
-            worker.join()
-        finally:
-            self._clone_transfer_running = False
-            set_hid_transfer_active(False)
-            self.unlock_ui()
-            progress.close()
-
-        canceled = state["canceled"]
-        failed_addr = state["failed_addr"]
+    def _clone_written(self, keyboard, canceled, failed_addr):
         ok = failed_addr is None
 
         if canceled or not ok:
@@ -178303,6 +178322,7 @@ written once:
     ask_number(parent, title, label, value, minimum, maximum, step, on_number)
     ask_choice(parent, title, label, items, current, on_choice)     one of a list
     ask_colour(parent, initial, title, on_colour)   the colour picker
+    ask_open_file / ask_open_files / save_file_path + file_saved     files (see further down)
 
 (webmain.py makes any remaining plain exec_() safe on the web, but with its answer lost. Use these
 wherever the answer matters.)"""
@@ -178428,6 +178448,129 @@ def ask_text(parent, title, label, text, on_text):
     typed, ok = QInputDialog.getText(parent, title, label, text=text)
     if ok:
         on_text(typed)
+
+
+# ---- files -------------------------------------------------------------------------------------
+# On the desktop these are the usual file boxes. A web page cannot see the computer's folders: there
+# the browser's own "choose a file" box is used, the chosen file is copied into the app's private
+# file space and its path there is handed on; a saved file is written to that space and then handed
+# to the browser as a download. So the calling code reads and writes ordinary paths either way:
+#
+#     ask_open_file(parent, title, filters, on_path)        on_path(path) unless cancelled
+#     ask_open_files(parent, title, filters, on_paths)      on_paths([path, ...]) unless cancelled
+#     path = save_file_path(parent, title, name, filters)   "" if cancelled; write the file there...
+#     file_saved(path)                                      ...then say so (on the web: the download)
+#
+# `filters` is Qt's "Loops (*.loop);;All files (*)". The page's side of this is in the web build's
+# index.html; the two talk through vialglue.notify_progress and the page's "py" message.
+
+_WEB_FILES = "/tmp/msw-files"
+_picks = {}         # request number -> (what to call, whether several files were asked for)
+_parts = {}         # (request number, file number) -> the pieces of that file as they arrive
+_pick_number = [0]
+
+
+def _to_page(message):
+    import json
+    import vialglue
+    vialglue.notify_progress(-1, "msw-file:" + json.dumps(message))
+
+
+def _endings(filters):
+    import re
+    return ",".join(sorted(set("." + e for e in re.findall(r"\*\.(\w+)", filters or ""))))
+
+
+def _web_pick(filters, several, then):
+    _pick_number[0] += 1
+    _picks[_pick_number[0]] = (then, several)
+    _to_page({"do": "open", "id": _pick_number[0], "accept": _endings(filters), "multiple": bool(several)})
+
+
+def _file_part(pick, index, text):
+    """(called by the page) a piece of a chosen file, in base64"""
+    _parts.setdefault((pick, index), []).append(text)
+
+
+def _files_done(pick, names):
+    """(called by the page) every piece has been sent; `names` are the files' names, URL-quoted.
+    None chosen: the request is forgotten."""
+    import base64
+    import os
+    import sys
+    from urllib.parse import unquote
+    then, several = _picks.pop(pick, (None, False))
+    try:
+        paths = []
+        for index, quoted in enumerate(names):
+            data = base64.b64decode("".join(_parts.pop((pick, index), [])))
+            folder = "%s/in/%d-%d" % (_WEB_FILES, pick, index)
+            os.makedirs(folder, exist_ok=True)
+            path = folder + "/" + (os.path.basename(unquote(quoted).replace("\\", "/")) or "file")
+            with open(path, "wb") as handle:
+                handle.write(data)
+            paths.append(path)
+        if then is not None and paths:
+            then(paths if several else paths[0])
+    except Exception:
+        sys.excepthook(*sys.exc_info())
+
+
+def ask_open_file(parent, title, filters, on_path):
+    """Asks for a file to open; calls on_path(its path) unless cancelled."""
+    if ON_WEB:
+        _web_pick(filters, False, on_path)
+        return
+    from PyQt5.QtWidgets import QFileDialog
+    path, _ = QFileDialog.getOpenFileName(parent, title, "", filters)
+    if path:
+        on_path(path)
+
+
+def ask_open_files(parent, title, filters, on_paths):
+    """Asks for one or more files to open; calls on_paths(their paths) unless cancelled."""
+    if ON_WEB:
+        _web_pick(filters, True, on_paths)
+        return
+    from PyQt5.QtWidgets import QFileDialog
+    paths, _ = QFileDialog.getOpenFileNames(parent, title, "", filters)
+    if paths:
+        on_paths(paths)
+
+
+def save_file_path(parent, title, name, filters):
+    """Asks where to save a file (`name` is the name offered) and returns the path, "" if
+    cancelled. A name typed without an ending gets the offered name's ending. Whoever writes the
+    file calls file_saved(path) afterwards. On the web nothing is asked (so this never waits):
+    the file goes to the browser's downloads under the offered name."""
+    import os
+    ending = os.path.splitext(name)[1]
+    if ON_WEB:
+        _pick_number[0] += 1
+        folder = "%s/out/%d" % (_WEB_FILES, _pick_number[0])
+        os.makedirs(folder, exist_ok=True)
+        return folder + "/" + (os.path.basename(name) or "file")
+    from PyQt5.QtWidgets import QFileDialog
+    path, _ = QFileDialog.getSaveFileName(parent, title, name, filters)
+    if path and ending and not os.path.splitext(path)[1]:
+        path += ending
+    return path
+
+
+def file_saved(path):
+    """Call once a file from save_file_path has been written. On the web this hands it to the
+    browser as a download; on the desktop there is nothing more to do."""
+    if not ON_WEB or not str(path).startswith(_WEB_FILES + "/out/"):
+        return
+    import base64
+    import os
+    with open(path, "rb") as handle:
+        data = handle.read()
+    _to_page({"do": "save", "name": os.path.basename(path), "data": base64.b64encode(data).decode("ascii")})
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 # SPDX-License-Identifier: GPL-2.0-or-later
 import os
 
