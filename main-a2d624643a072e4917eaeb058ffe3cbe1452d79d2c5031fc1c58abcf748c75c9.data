@@ -446,7 +446,7 @@ from PyQt5.QtWidgets import (QWidget, QPushButton, QHBoxLayout, QVBoxLayout,
                              QLabel, QGroupBox, QMessageBox, QGridLayout,
                              QComboBox, QSpinBox, QLineEdit, QScrollArea,
                              QFrame, QButtonGroup, QRadioButton, QCheckBox, QSlider,
-                             QInputDialog, QTabWidget, QDialog, QDialogButtonBox,
+                             QTabWidget, QDialog, QDialogButtonBox,
                              QApplication, QToolButton, QTextEdit, QSizePolicy)
 
 from editor.basic_editor import BasicEditor
@@ -454,6 +454,7 @@ from editor import drum_voices
 from util import tr
 from vial_device import VialKeyboard
 from widgets.combo_box import ArrowComboBox
+from web_dialogs import run_dialog, ask_question, ask_text, ask_number, ask_choice
 
 logger = logging.getLogger(__name__)
 
@@ -1374,30 +1375,33 @@ class BasicStepSequencerGrid(QWidget):
             return name.replace(" ", "\n")
         return "{}{}".format(note_names[note_index], octave)
 
-    def _manual_note_octave(self, current_note_index=0, current_octave=4):
-        """The classic manual "Choose note" + "Choose octave" dialogs. Returns
-        (note_index, octave) or None if cancelled."""
+    def _manual_note_octave(self, current_note_index, current_octave, on_picked):
+        """The classic manual "Choose note" + "Choose octave" dialogs. Calls
+        on_picked(note_index, octave) unless cancelled."""
         note_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-        note, ok1 = QInputDialog.getItem(self, "Choose Note", "Choose note:", note_names,
-                                         current_note_index, False)
-        if not ok1:
-            return None
-        octave, ok2 = QInputDialog.getInt(self, "Choose Octave", "Choose octave:",
-                                          current_octave, 0, 7, 1)
-        if not ok2:
-            return None
-        return (note_names.index(note), octave)
 
-    def _pick_note_for_row(self, current_note_index=0, current_octave=4):
+        def note_chosen(note):
+            ask_number(self, "Choose Octave", "Choose octave:", current_octave, 0, 7, 1,
+                       lambda octave: on_picked(note_names.index(note), octave))
+
+        ask_choice(self, "Choose Note", "Choose note:", note_names, current_note_index,
+                   note_chosen)
+
+    def _pick_note_for_row(self, current_note_index, current_octave, on_picked):
         """Open the drum-binding picker (4x7 drum voices + "Choose note…").
-        Returns (note_index, octave) or None if cancelled."""
+        Calls on_picked(note_index, octave) unless cancelled."""
         picker = DrumBindingPicker(self)
-        if picker.exec_() != QDialog.Accepted or picker.result_note is None:
-            return None
-        if picker.result_note == 'manual':
-            return self._manual_note_octave(current_note_index, current_octave)
-        note = picker.result_note
-        return (note % 12, note // 12)
+
+        def accepted():
+            if picker.result_note is None:
+                return
+            if picker.result_note == 'manual':
+                self._manual_note_octave(current_note_index, current_octave, on_picked)
+                return
+            note = picker.result_note
+            on_picked(note % 12, note // 12)
+
+        run_dialog(picker, accepted)
 
     def add_note_row(self):
         """Add a new note row"""
@@ -1405,13 +1409,12 @@ class BasicStepSequencerGrid(QWidget):
             QMessageBox.warning(self, "Maximum Rows", "Maximum 128 note rows reached")
             return
 
-        result = self._pick_note_for_row(0, 4)
-        if result is None:
-            return
-        note_index, octave = result
-        self._create_row(note_index, octave)
-        self._update_add_button_position()
-        self.dataChanged.emit()
+        def picked(note_index, octave):
+            self._create_row(note_index, octave)
+            self._update_add_button_position()
+            self.dataChanged.emit()
+
+        self._pick_note_for_row(0, 4, picked)
 
     def edit_note_row(self, row_idx):
         """Edit an existing note row"""
@@ -1420,57 +1423,59 @@ class BasicStepSequencerGrid(QWidget):
 
         row_data = self.rows[row_idx]
 
-        result = self._pick_note_for_row(row_data['note'], row_data['octave'])
-        if result is None:
-            return
-        row_data['note'], row_data['octave'] = result
+        def picked(note_index, octave):
+            row_data['note'], row_data['octave'] = note_index, octave
 
-        # Update label (row offset +2 for headers, col 1 for note widgets)
-        item = self.grid_layout.itemAtPosition(row_idx + 2, 1)
-        if item and item.widget():
-            widget = item.widget()
-            # Find the note label button (not the delete "X" button)
-            for btn in widget.findChildren(QPushButton):
-                if btn.text() != "X":
-                    btn.setText(self._row_label(row_data['note'], row_data['octave']))
-                    break
+            # Update label (row offset +2 for headers, col 1 for note widgets)
+            item = self.grid_layout.itemAtPosition(row_idx + 2, 1)
+            if item and item.widget():
+                widget = item.widget()
+                # Find the note label button (not the delete "X" button)
+                for btn in widget.findChildren(QPushButton):
+                    if btn.text() != "X":
+                        btn.setText(self._row_label(row_data['note'], row_data['octave']))
+                        break
 
-        self.dataChanged.emit()
+            self.dataChanged.emit()
+
+        self._pick_note_for_row(row_data['note'], row_data['octave'], picked)
 
     def delete_note_row(self, row_idx):
         """Delete a note row"""
-        reply = QMessageBox.question(
+        def answered(reply):
+            if reply != QMessageBox.Yes:
+                return
+
+            # Remove widgets
+            row_data = self.rows[row_idx]
+
+            # Remove note widget (column 1, row offset +2)
+            item = self.grid_layout.itemAtPosition(row_idx + 2, 1)
+            if item and item.widget():
+                item.widget().deleteLater()
+
+            # Remove cells
+            for cell in row_data['cells']:
+                self.grid_layout.removeWidget(cell)
+                cell.deleteLater()
+
+            # Remove from list
+            self.rows.pop(row_idx)
+
+            # Rebuild grid (re-index rows)
+            self.rebuild_grid()
+            self._update_add_button_position()
+            self._update_note_label_position()
+            self.dataChanged.emit()
+
+        ask_question(
             self,
             "Delete Row",
             "Are you sure you want to delete this note row?",
             QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
+            answered,
+            default=QMessageBox.No
         )
-
-        if reply != QMessageBox.Yes:
-            return
-
-        # Remove widgets
-        row_data = self.rows[row_idx]
-
-        # Remove note widget (column 1, row offset +2)
-        item = self.grid_layout.itemAtPosition(row_idx + 2, 1)
-        if item and item.widget():
-            item.widget().deleteLater()
-
-        # Remove cells
-        for cell in row_data['cells']:
-            self.grid_layout.removeWidget(cell)
-            cell.deleteLater()
-
-        # Remove from list
-        self.rows.pop(row_idx)
-
-        # Rebuild grid (re-index rows)
-        self.rebuild_grid()
-        self._update_add_button_position()
-        self._update_note_label_position()
-        self.dataChanged.emit()
 
     def rebuild_grid(self):
         """Rebuild entire grid after deletion"""
@@ -1637,10 +1642,13 @@ class BasicStepSequencerGrid(QWidget):
         # Show velocity popup (no octave for step sequencer) - use current value if active
         current_velocity = cell.velocity if cell.active else self.default_velocity
         popup = VelocityOctavePopup(current_velocity, octave=None, parent=self)
-        if popup.exec_() == QDialog.Accepted:
+
+        def accepted():
             velocity, _ = popup.get_values()
             cell.set_active(True, velocity, 0)
             self.dataChanged.emit()
+
+        run_dialog(popup, accepted)
 
     def get_grid_data(self, rate_16ths=16):
         """Get grid data as list of notes with timing
@@ -2239,10 +2247,13 @@ class BasicArpeggiatorGrid(QWidget):
                                     allow_negative_octave=allow_negative,
                                     allow_positive_octave=allow_positive,
                                     parent=self)
-        if popup.exec_() == QDialog.Accepted:
+
+        def accepted():
             velocity, octave = popup.get_values()
             cell.set_active(True, velocity, octave)
             self.dataChanged.emit()
+
+        run_dialog(popup, accepted)
 
     def get_grid_data(self, rate_16ths=16):
         """Get grid data as list of notes with timing
@@ -3726,16 +3737,18 @@ class Arpeggiator(BasicEditor):
         from protocol.feature_names import get_feature_name_manager, FEATURE_ARP, MAX_NAME_LENGTH
         mgr = get_feature_name_manager()
         current = mgr.get_name(FEATURE_ARP, index)
-        new_name, ok = QInputDialog.getText(
-            None, "Rename Arp Preset",
-            f"Name for User Arp {index + 1} (max {MAX_NAME_LENGTH} chars):",
-            text=current
-        )
-        if ok:
+
+        def renamed(new_name):
             mgr.set_name(FEATURE_ARP, index, new_name.strip()[:MAX_NAME_LENGTH])
             display = mgr.get_name(FEATURE_ARP, index)
             title_label.setText(f"<b>{display}</b>")
             self.preset_tabs.setTabText(index, display)
+
+        ask_text(
+            None, "Rename Arp Preset",
+            f"Name for User Arp {index + 1} (max {MAX_NAME_LENGTH} chars):",
+            current, renamed
+        )
 
     def rebuild_steps(self):
         """Rebuild step widgets based on step count - preserve existing data"""
@@ -3966,21 +3979,23 @@ class Arpeggiator(BasicEditor):
 
     def reset_all_steps(self):
         """Reset all steps to empty (with confirmation)"""
-        reply = QMessageBox.question(
+        def answered(reply):
+            if reply == QMessageBox.Yes:
+                for widget in self.step_widgets:
+                    widget.set_step_data([])  # Empty list of notes
+                # Clear the Basic grid as well (it keeps its own cells)
+                if hasattr(self, 'basic_grid') and self.basic_grid:
+                    self.sync_advanced_to_basic()
+                self.update_status("All steps reset to empty")
+
+        ask_question(
             None,
             "Reset All Steps",
             "Are you sure you want to clear all notes from all steps?",
             QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
+            answered,
+            default=QMessageBox.No
         )
-
-        if reply == QMessageBox.Yes:
-            for widget in self.step_widgets:
-                widget.set_step_data([])  # Empty list of notes
-            # Clear the Basic grid as well (it keeps its own cells)
-            if hasattr(self, 'basic_grid') and self.basic_grid:
-                self.sync_advanced_to_basic()
-            self.update_status("All steps reset to empty")
 
     def copy_preset_to_clipboard(self):
         """Copy current preset data to internal clipboard"""
@@ -5044,16 +5059,18 @@ class StepSequencer(Arpeggiator):
         from protocol.feature_names import get_feature_name_manager, FEATURE_SEQ, MAX_NAME_LENGTH
         mgr = get_feature_name_manager()
         current = mgr.get_name(FEATURE_SEQ, index)
-        new_name, ok = QInputDialog.getText(
-            None, "Rename Seq Preset",
-            f"Name for User Seq {index + 1} (max {MAX_NAME_LENGTH} chars):",
-            text=current
-        )
-        if ok:
+
+        def renamed(new_name):
             mgr.set_name(FEATURE_SEQ, index, new_name.strip()[:MAX_NAME_LENGTH])
             display = mgr.get_name(FEATURE_SEQ, index)
             title_label.setText(f"<b>{display}</b>")
             self.preset_tabs.setTabText(index, display)
+
+        ask_text(
+            None, "Rename Seq Preset",
+            f"Name for User Seq {index + 1} (max {MAX_NAME_LENGTH} chars):",
+            current, renamed
+        )
 
     def gather_preset_data(self):
         """Override to set preset_type to step sequencer"""
@@ -8432,8 +8449,7 @@ with configurable timing, feedback, channel routing, and transposition.
 
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                               QComboBox, QGroupBox, QMessageBox, QSpinBox, QSlider,
-                              QCheckBox, QSizePolicy, QScrollArea, QTabWidget, QToolTip,
-                              QInputDialog)
+                              QCheckBox, QSizePolicy, QScrollArea, QTabWidget, QToolTip)
 from PyQt5.QtCore import Qt
 
 from editor.basic_editor import BasicEditor
@@ -8443,6 +8459,7 @@ from protocol.delay_protocol import (ProtocolDelay, DelaySlot,
                                       RATE_MODE_BPM, RATE_MODE_FIXED_MS,
                                       TRANSPOSE_FIXED, TRANSPOSE_CUMULATIVE)
 from vial_device import VialKeyboard
+from web_dialogs import ask_text
 
 
 # Repeats slider: positions 0-9 map to [1,2,3,4,5,6,7,8,9,255]
@@ -8978,17 +8995,17 @@ class DelaySlotEditor(QWidget):
         from protocol.feature_names import get_feature_name_manager, FEATURE_DELAY, MAX_NAME_LENGTH
         mgr = get_feature_name_manager()
         current = mgr.get_name(FEATURE_DELAY, self.slot_index)
-        new_name, ok = QInputDialog.getText(
-            self, "Rename Delay Slot",
-            f"Name for Delay {self.slot_index + 1} (max {MAX_NAME_LENGTH} chars):",
-            text=current
-        )
-        if ok:
+
+        def renamed(new_name):
             mgr.set_name(FEATURE_DELAY, self.slot_index, new_name.strip()[:MAX_NAME_LENGTH])
             display = mgr.get_name(FEATURE_DELAY, self.slot_index)
             self.title_label.setText(f"<b>{display}</b>")
             if hasattr(self, '_tab_widget') and self._tab_widget:
                 self._tab_widget.setTabText(self.slot_index, display)
+
+        ask_text(self, "Rename Delay Slot",
+                 f"Name for Delay {self.slot_index + 1} (max {MAX_NAME_LENGTH} chars):",
+                 current, renamed)
 
     def load_from_slot(self, slot):
         """Load settings from a DelaySlot object"""
@@ -9377,6 +9394,7 @@ from keycodes.keycodes import Keycode
 from widgets.keycode_button import KeycodeButton, install_click_away_deselect
 from tabbed_keycodes import TabbedKeycodes
 from vial_device import VialKeyboard
+from web_dialogs import ask_yes_no
 import widgets.resources  # Import Qt resources for switch crossection image
 
 
@@ -10759,13 +10777,7 @@ class DKSEntryUI(QWidget):
         if not self.dks_protocol:
             return
 
-        reply = QMessageBox.question(
-            self, "Confirm Reset",
-            f"Reset DKS_{self.slot_idx:02d} to default configuration?",
-            QMessageBox.Yes | QMessageBox.No
-        )
-
-        if reply == QMessageBox.Yes:
+        def do_reset():
             self._log(f"User requested reset of slot {self.slot_idx}", "INFO")
             self.reset_btn.setEnabled(False)
             try:
@@ -10789,6 +10801,12 @@ class DKSEntryUI(QWidget):
             else:
                 self._log(f"Slot {self.slot_idx} reset FAILED", "ERROR")
                 QMessageBox.warning(self, "Error", "Failed to reset slot")
+
+        ask_yes_no(
+            self, "Confirm Reset",
+            f"Reset DKS_{self.slot_idx:02d} to default configuration?",
+            do_reset
+        )
 
     def _on_save_eeprom(self):
         """Save to EEPROM"""
@@ -10819,13 +10837,7 @@ class DKSEntryUI(QWidget):
         if not self.dks_protocol:
             return
 
-        reply = QMessageBox.question(
-            self, "Confirm Reset",
-            "Reset ALL DKS slots to default configuration? This cannot be undone!",
-            QMessageBox.Yes | QMessageBox.No
-        )
-
-        if reply == QMessageBox.Yes:
+        def do_reset():
             self._log("User requested RESET ALL SLOTS", "INFO")
             self.reset_all_btn.setEnabled(False)
             try:
@@ -10850,6 +10862,12 @@ class DKSEntryUI(QWidget):
             else:
                 self._log("Reset all slots: FAILED", "ERROR")
                 QMessageBox.warning(self, "Error", "Failed to reset slots")
+
+        ask_yes_no(
+            self, "Confirm Reset",
+            "Reset ALL DKS slots to default configuration? This cannot be undone!",
+            do_reset
+        )
 
     def _on_load_eeprom(self):
         """Load all slots from EEPROM"""
@@ -11773,7 +11791,7 @@ class GroupedEditor(BasicEditor):
 # SPDX-License-Identifier: GPL-2.0-or-later
 import json
 import ui_mode
-from web_dialogs import run_dialog, ask_yes_no, ask_text
+from web_dialogs import run_dialog, ask_yes_no, ask_text, ask_question
 import struct
 
 import sys
@@ -11781,7 +11799,7 @@ import sys
 from PyQt5.QtWidgets import (QHBoxLayout, QLabel, QVBoxLayout, QMessageBox, QWidget,
                               QGroupBox, QSlider, QCheckBox, QPushButton, QComboBox, QFrame,
                               QSizePolicy, QScrollArea, QTabWidget, QDialog, QDialogButtonBox,
-                              QSpinBox, QGridLayout, QMenu, QToolButton, QAction, QInputDialog,
+                              QSpinBox, QGridLayout, QMenu, QToolButton, QAction,
                               QGraphicsView, QGraphicsScene, QStyle)
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSettings, QEvent, QPointF
 from PyQt5.QtGui import QCursor, QPainter
@@ -13833,16 +13851,20 @@ class QuickActuationWidget(QWidget):
         from protocol.feature_names import get_feature_name_manager, FEATURE_LAYER, MAX_NAME_LENGTH
         mgr = get_feature_name_manager()
         current = mgr.get_name(FEATURE_LAYER, self.current_layer)
-        new_name, ok = QInputDialog.getText(
+        layer = self.current_layer
+
+        def rename(new_name):
+            if new_name.strip():
+                mgr.set_name(FEATURE_LAYER, layer, new_name)
+                self.update_layer_title()
+                # Also notify parent to refresh layer button tooltips
+                self.layer_renamed.emit()
+
+        ask_text(
             self, "Rename Layer",
-            "Name for Layer {} (max {} chars, uppercase):".format(self.current_layer + 1, MAX_NAME_LENGTH),
-            text=current
+            "Name for Layer {} (max {} chars, uppercase):".format(layer + 1, MAX_NAME_LENGTH),
+            current, rename
         )
-        if ok and new_name.strip():
-            mgr.set_name(FEATURE_LAYER, self.current_layer, new_name)
-            self.update_layer_title()
-            # Also notify parent to refresh layer button tooltips
-            self.layer_renamed.emit()
 
 
 class EncoderButton(QWidget):
@@ -15278,21 +15300,32 @@ class KeymapEditor(BasicEditor):
     def save_layout(self):
         return self.keyboard.save_layout()
 
-    def restore_layout(self, data):
+    def restore_layout(self, data, after=None):
+        """Restores a saved layout, asking first if it belongs to another keyboard.
+        `after`, if given, is called when this is over, restored or refused (on the web
+        that is later than this returns: see web_dialogs)."""
+        def restore():
+            self.keyboard.restore_layout(data)
+            self.refresh_layer_display()
+            # Schedule rescan via debounce timer rather than calling it directly,
+            # because main_window.on_layout_load() calls rebuild() immediately
+            # after this returns, and a synchronous rescan would leave stale HID
+            # responses in the USB buffer that corrupt the subsequent reload.
+            self._schedule_rescan()
+
+        def answered(ret):
+            if ret == QMessageBox.Yes:
+                restore()
+            if after is not None:
+                after()
+
         if json.loads(data.decode("utf-8")).get("uid") != self.keyboard.keyboard_id:
-            ret = QMessageBox.question(self.widget(), "",
-                                       tr("KeymapEditor", "Saved keymap belongs to a different keyboard,"
-                                                          " are you sure you want to continue?"),
-                                       QMessageBox.Yes | QMessageBox.No)
-            if ret != QMessageBox.Yes:
-                return
-        self.keyboard.restore_layout(data)
-        self.refresh_layer_display()
-        # Schedule rescan via debounce timer rather than calling it directly,
-        # because main_window.on_layout_load() calls rebuild() immediately
-        # after this returns, and a synchronous rescan would leave stale HID
-        # responses in the USB buffer that corrupt the subsequent reload.
-        self._schedule_rescan()
+            ask_question(self.widget(), "",
+                         tr("KeymapEditor", "Saved keymap belongs to a different keyboard,"
+                                            " are you sure you want to continue?"),
+                         QMessageBox.Yes | QMessageBox.No, answered)
+            return
+        answered(QMessageBox.Yes)
 
     def on_any_keycode(self):
         if self.container.active_key is None:
@@ -15458,14 +15491,16 @@ class KeymapEditor(BasicEditor):
             self.nav_layer_checkbox.setStyleSheet("QCheckBox { padding: 2px 6px; }")
         self.nav_layer_checkbox.blockSignals(False)
 
-    def _nav_warning(self, suppress_key, text):
+    def _nav_warning(self, suppress_key, text, on_yes, on_no=None):
         """Show a Yes/No navigation-layer warning with a "do not show again"
-        checkbox. Returns True when the action may proceed. The suppression is
-        only persisted when the user proceeds (Yes), so a suppressed dialog can
-        never block a later confirmation."""
+        checkbox. Calls on_yes() when the action may proceed, on_no() when it
+        was refused (on the web that is later than this returns). The
+        suppression is only persisted when the user proceeds (Yes), so a
+        suppressed dialog can never block a later confirmation."""
         settings = QSettings("MIDIswitch", "SwitchStation")
         if settings.value(suppress_key, False, type=bool):
-            return True
+            on_yes()
+            return
         box = QMessageBox(self.widget())
         box.setIcon(QMessageBox.Warning)
         box.setWindowTitle(tr("KeymapEditor", "Navigation Layer Warning"))
@@ -15474,19 +15509,23 @@ class KeymapEditor(BasicEditor):
         box.setDefaultButton(QMessageBox.No)
         dont_show = QCheckBox(tr("KeymapEditor", "Do not show this message again"))
         box.setCheckBox(dont_show)
+
+        def answered(ret):
+            if ret == QMessageBox.Yes:
+                if dont_show.isChecked():
+                    settings.setValue(suppress_key, True)
+                on_yes()
+            elif on_no is not None:
+                on_no()
+
         if sys.platform == "emscripten":
             # The web build cannot wait for the answer (no nested event
-            # loop): show the warning as a notice and let the change go ahead.
-            box.setStandardButtons(QMessageBox.Ok)
-            box.setCheckBox(None)
-            box.setModal(False)
+            # loop): show the warning and act when it is answered.
+            box.finished.connect(answered)
             box.show()
             self._nav_notice = box
-            return True
-        ret = box.exec_()
-        if ret == QMessageBox.Yes and dont_show.isChecked():
-            settings.setValue(suppress_key, True)
-        return ret == QMessageBox.Yes
+            return
+        answered(box.exec_())
 
     def on_nav_layer_clicked(self, checked):
         """Handle the "Make Navigation Layer" checkbox click."""
@@ -15502,50 +15541,59 @@ class KeymapEditor(BasicEditor):
             self._update_nav_layer_display()
             return
 
-        proceed = self._nav_warning(
+        layer = self.current_layer
+
+        def change():
+            if self.keyboard is None:
+                return      # (the keyboard went while the question was open)
+            if self.keyboard.set_nav_layer(layer):
+                self.nav_layer = layer
+            else:
+                QMessageBox.warning(
+                    self.widget(),
+                    tr("KeymapEditor", "Navigation Layer"),
+                    tr("KeymapEditor", "Failed to set the navigation layer on the device."))
+            self.refresh_layer_display()
+
+        self._nav_warning(
             "nav_layer/suppress_change_warning",
             tr("KeymapEditor",
                "!WARNING: YOU ARE TRYING TO CHANGE THE NAVIGATION LAYER ON "
                "THE DEVICE.\n\nTHE NAVIGATION LAYER IS USED TO NAVIGATE MENUS "
                "ON THE DEVICE AND IF CHANGED MAY MAKE YOU UNABLE TO NAVIGATE "
-               "MENUS ON THE DEVICE.\n\nARE YOU SURE YOU WANT TO PROCEED?"))
-        if not proceed:
-            self._update_nav_layer_display()
-            return
+               "MENUS ON THE DEVICE.\n\nARE YOU SURE YOU WANT TO PROCEED?"),
+            change, self._update_nav_layer_display)
 
-        if self.keyboard.set_nav_layer(self.current_layer):
-            self.nav_layer = self.current_layer
-        else:
-            QMessageBox.warning(
-                self.widget(),
-                tr("KeymapEditor", "Navigation Layer"),
-                tr("KeymapEditor", "Failed to set the navigation layer on the device."))
-        self.refresh_layer_display()
-
-    def _nav_layer_edit_allowed(self, layer, row, col, new_keycode):
+    def _nav_layer_edit_allowed(self, layer, row, col, new_keycode, on_allowed):
         """Gate a keymap edit on the NAVIGATION layer: if it would remove the
         last A-Z / ESC / arrow key the on-device menus depend on, warn (with a
-        "do not show again" option) before proceeding."""
+        "do not show again" option) before proceeding. Calls on_allowed() when
+        the edit may go ahead (on the web, after a warning, that is later than
+        this returns)."""
         if layer != self.nav_layer or self.keyboard is None:
-            return True
+            on_allowed()
+            return
         old = self.keyboard.layout.get((layer, row, col), "KC_NO")
         if old not in self.NAV_REQUIRED_KEYS or old == new_keycode:
-            return True
+            on_allowed()
+            return
         # Still available somewhere else on this layer's physical rows?
         for r2 in range(5):
             for c2 in range(14):
                 if (r2, c2) == (row, col):
                     continue
                 if self.keyboard.layout.get((layer, r2, c2), "KC_NO") == old:
-                    return True
-        return self._nav_warning(
+                    on_allowed()
+                    return
+        self._nav_warning(
             "nav_layer/suppress_required_key_warning",
             tr("KeymapEditor",
                "WARNING: A-Z, ESC AND ARROW KEYS ARE NECESSARY FOR THE "
                "NAVIGATION LAYER.\n\nTHE NAVIGATION LAYER IS USED TO NAVIGATE "
                "MENUS ON THE DEVICE AND IF CHANGED MAY MAKE YOU UNABLE TO "
                "NAVIGATE MENUS ON THE DEVICE.\n\nARE YOU SURE YOU WANT TO "
-               "PROCEED?"))
+               "PROCEED?"),
+            on_allowed)
 
     def set_key(self, keycode):
         """ Change currently selected key to provided keycode """
@@ -15628,24 +15676,26 @@ class KeymapEditor(BasicEditor):
 
             # Removing the last A-Z / ESC / arrow key from the NAVIGATION
             # layer can make the on-device menus impossible to drive — warn.
-            if not self._nav_layer_edit_allowed(l, r, c, keycode):
-                return
-
-            # Picking Space for a key that already shows Space still writes it:
-            # the keyboard may hold the other raw value for that key (see
-            # read_aliases in keycodes_v6.py), which set_key would skip as
-            # "unchanged".
-            if keycode == self.keyboard.layout.get((l, r, c)) and Keycode.has_read_alias(keycode):
-                self.keyboard.layout[(l, r, c)] = None
-                try:
+            def write():
+                if self.keyboard is None:
+                    return      # (the keyboard went while the warning was open)
+                # Picking Space for a key that already shows Space still writes it:
+                # the keyboard may hold the other raw value for that key (see
+                # read_aliases in keycodes_v6.py), which set_key would skip as
+                # "unchanged".
+                if keycode == self.keyboard.layout.get((l, r, c)) and Keycode.has_read_alias(keycode):
+                    self.keyboard.layout[(l, r, c)] = None
+                    try:
+                        self.keyboard.set_key(l, r, c, keycode)
+                    finally:
+                        if self.keyboard.layout.get((l, r, c)) is None:
+                            self.keyboard.layout[(l, r, c)] = keycode
+                else:
                     self.keyboard.set_key(l, r, c, keycode)
-                finally:
-                    if self.keyboard.layout.get((l, r, c)) is None:
-                        self.keyboard.layout[(l, r, c)] = keycode
-            else:
-                self.keyboard.set_key(l, r, c, keycode)
-            self.refresh_layer_display()
-            self._schedule_rescan()
+                self.refresh_layer_display()
+                self._schedule_rescan()
+
+            self._nav_layer_edit_allowed(l, r, c, keycode, write)
 
     def on_key_clicked(self):
         """ Called when a key on the keyboard widget is clicked """
@@ -16696,11 +16746,12 @@ from PyQt5.QtGui import QDesktopServices, QPalette
 from PyQt5.QtWidgets import (QWidget, QPushButton, QHBoxLayout, QVBoxLayout, QSizePolicy,
                              QLabel, QGroupBox, QFileDialog, QMessageBox, QProgressBar,
                              QListWidget, QListWidgetItem, QGridLayout, QCheckBox, QButtonGroup,
-                             QRadioButton, QScrollArea, QFrame, QInputDialog, QApplication,
+                             QRadioButton, QScrollArea, QFrame, QApplication,
                              QTabWidget)
 
 from editor.basic_editor import BasicEditor
 from util import tr, set_hid_transfer_active
+from web_dialogs import ask_question, ask_number
 from vial_device import VialKeyboard
 import math
 
@@ -18181,14 +18232,17 @@ class LoopManager(BasicEditor):
     def on_clear_all_loops(self):
         """Clear all loop content on the device"""
         # Confirmation dialog
-        reply = QMessageBox.question(
+        ask_question(
             None,
             tr("LoopManager", "Clear All Loops"),
             tr("LoopManager", "Are you sure you want to clear ALL loop content on the device?\n\nThis action cannot be undone."),
             QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
+            self._clear_all_loops_answered,
+            default=QMessageBox.No
         )
 
+    def _clear_all_loops_answered(self, reply):
+        """The answer to on_clear_all_loops' question (asked without waiting, for the web build)"""
         if reply != QMessageBox.Yes:
             return
 
@@ -19042,27 +19096,29 @@ class LoopManager(BasicEditor):
 
             elif 'loop_data' in file_info:
                 # Single .loop file - ask which loop to load to
-                loop_num, ok = QInputDialog.getInt(
-                    None, "Select Loop", f"Load to which loop (1-{NUM_LOOPS})?", 1, 1, NUM_LOOPS
-                )
-                if not ok:
-                    return
+                def load_to(loop_num):
+                    try:
+                        logger.info(f"Loading single loop file to Loop {loop_num}")
 
-                logger.info(f"Loading single loop file to Loop {loop_num}")
+                        self.load_progress_label.setText(f"Loading to Loop {loop_num}...")
+                        self.load_progress_bar.setValue(50)
+                        self.load_progress_bar.setVisible(True)
 
-                self.load_progress_label.setText(f"Loading to Loop {loop_num}...")
-                self.load_progress_bar.setValue(50)
-                self.load_progress_bar.setVisible(True)
+                        success = self.load_loop_data_to_device(file_info['loop_data'], loop_num)
 
-                success = self.load_loop_data_to_device(file_info['loop_data'], loop_num)
+                        if success:
+                            self.load_progress_label.setText(f"Loaded to Loop {loop_num}")
+                            self.load_progress_bar.setValue(100)
+                        else:
+                            QMessageBox.warning(None, "Warning", f"Failed to load to Loop {loop_num}")
 
-                if success:
-                    self.load_progress_label.setText(f"Loaded to Loop {loop_num}")
-                    self.load_progress_bar.setValue(100)
-                else:
-                    QMessageBox.warning(None, "Warning", f"Failed to load to Loop {loop_num}")
+                        QTimer.singleShot(2000, self.reset_transfer_state)
+                    except Exception as e:
+                        logger.info(f"Error in on_load_all_tracks: {e}")
+                        QMessageBox.critical(None, "Error", f"Failed to load tracks: {str(e)}")
+                        self.reset_transfer_state()
 
-                QTimer.singleShot(2000, self.reset_transfer_state)
+                ask_number(None, "Select Loop", f"Load to which loop (1-{NUM_LOOPS})?", 1, 1, NUM_LOOPS, 1, load_to)
 
             else:
                 # MIDI file - load tracks sequentially to available loop slots
@@ -20184,6 +20240,7 @@ from PyQt5.QtWidgets import QGridLayout, QLabel, QSpinBox, QHBoxLayout, QPushBut
 from protocol.constants import VIAL_PROTOCOL_SETTINGS
 from util import tr
 from vial_device import VialKeyboard
+from web_dialogs import ask_yes_no
 
 
 class MacroSettingsDefs:
@@ -20340,11 +20397,13 @@ class MacroSettingsGroup(QGroupBox):
     def reset_settings(self):
         if self.keyboard is None:
             return
-        if QMessageBox.question(self, "",
-                                tr("MacroSettings", "Reset all Macro Settings to default values?"),
-                                QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+        def do_reset():
             self.keyboard.macro_settings_reset()
             self.reload_settings()
+
+        ask_yes_no(self, "",
+                   tr("MacroSettings", "Reset all Macro Settings to default values?"),
+                   do_reset)
 # SPDX-License-Identifier: GPL-2.0-or-later
 import ui_mode
 import math
@@ -26607,6 +26666,7 @@ from microtonal import (microtonal, BUILTIN_NAMES, FIRST_MIDI_NOTE, ROWS, COLS,
                         smart_layouts, how_to_play, LAYOUT_CELLS, SHARP_NAMES, notes_of_scale,
                         scale_from_notes)
 from util import tr
+from web_dialogs import run_dialog
 from vial_device import VialKeyboard
 from widgets.toggle_switch import ToggleSwitch
 
@@ -27399,17 +27459,19 @@ class MicrotonalPage(QbPage):
         else:
             start = self._notes[position]
         dialog = NoteDialog(self, start[0], start[1], position is not None, with_octave)
-        if dialog.exec_() != QDialog.Accepted:
-            return False
-        notes = [list(n) for n in self._notes]
-        value = dialog.value()
-        if position is None:
-            notes.append(value)
-        elif value is None:
-            del notes[position]
-        else:
-            notes[position] = value
-        return self._save_notes(notes)
+
+        def save():
+            notes = [list(n) for n in self._notes]
+            value = dialog.value()
+            if position is None:
+                notes.append(value)
+            elif value is None:
+                del notes[position]
+            else:
+                notes[position] = value
+            return self._save_notes(notes)
+
+        return run_dialog(dialog, save) or False    # (on the web: False at once, saved when accepted)
 
     def _save_notes(self, notes):
         slot = self._current_slot()
@@ -30985,7 +31047,7 @@ need firmware with the custom-set command (AppConfig.cset_get / cset_set)."""
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                              QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QScrollArea,
-                             QFrame, QPushButton, QMenu, QMessageBox, QSizePolicy)
+                             QFrame, QPushButton, QMenu, QSizePolicy)
 
 from editor.qb_pages.common import TITLE_STYLE, DESCRIPTION_STYLE, SECTION_STYLE, HINT_STYLE, Combo
 from editor.smartchord_sets import (SETS, KEY_NAMES, CUSTOM_SET_COUNT, CHORD_NONE, CHORD_CUSTOM, CHORDS,
@@ -30993,6 +31055,7 @@ from editor.smartchord_sets import (SETS, KEY_NAMES, CUSTOM_SET_COUNT, CHORD_NON
                                     chord_intervals, voicing, notes_text)
 from protocol.app_config import SC_SLOTS
 from util import tr
+from web_dialogs import ask_yes_no
 
 INVERSION_NAMES = ["Root position", "1st inversion", "2nd inversion", "3rd inversion", "4th inversion",
                    "5th inversion", "6th inversion", "7th inversion", "8th inversion"]
@@ -31289,9 +31352,17 @@ class SmartChordSetsPage(QWidget):
             custom.setTitle(_t("Custom (make one on the SmartChord tab)"))
             custom.setEnabled(False)
         button = self.table.cellWidget(key, 1)
-        chosen = menu.exec_(button.mapToGlobal(button.rect().bottomLeft()))
-        if chosen is not None and chosen.data() is not None:
-            self.set_entry(key, chord=chosen.data())
+
+        def on_chosen(chosen):      # (the submenus' actions are reported here as well)
+            if chosen.data() is not None:
+                self.set_entry(key, chord=chosen.data())
+
+        menu.triggered.connect(on_chosen)
+        old = getattr(self, "_chord_menu", None)
+        if old is not None:
+            old.deleteLater()
+        self._chord_menu = menu     # kept, so that it lives while it shows (it is not waited on)
+        menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
 
     def set_entry(self, key, chord=None, inversion=None):
         kind, index = self.current
@@ -31341,19 +31412,20 @@ class SmartChordSetsPage(QWidget):
         if kind != CUSTOM or index not in self.csets or self.app_config is None:
             return
         name = _t(custom_set_name(index))
-        answer = QMessageBox.question(
+
+        def delete():
+            reply = self.app_config.cset_set(index, False, [(0, 0)] * 12)
+            if reply is None:
+                self.set_status(_t("The keyboard did not delete it."))
+                return
+            del self.csets[index]
+            self.rebuild_list((BUILTIN, 0))
+            self.set_status(_t("{} deleted.").format(name))
+
+        ask_yes_no(
             self, _t("Delete set"),
             _t("Delete {}? Keys and QuickBuilds that play it then play the notes alone, "
-               "until a new set is made in its place.").format(name))
-        if answer != QMessageBox.Yes:
-            return
-        reply = self.app_config.cset_set(index, False, [(0, 0)] * 12)
-        if reply is None:
-            self.set_status(_t("The keyboard did not delete it."))
-            return
-        del self.csets[index]
-        self.rebuild_list((BUILTIN, 0))
-        self.set_status(_t("{} deleted.").format(name))
+               "until a new set is made in its place.").format(name), delete)
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The QuickBuild tab: what each of the 100 QuickBuild buttons does, with the
 editors for the things QuickBuilds play as tabs beside it.
@@ -31374,6 +31446,7 @@ from protocol.feature_names import (get_feature_name_manager, FEATURE_ARP, FEATU
                                     FEATURE_TOGGLE, FEATURE_MACRO)
 from widgets.combo_box import ArrowComboBox
 from util import tr
+from web_dialogs import run_dialog
 from vial_device import VialKeyboard
 
 QUICKBUILD_COUNT = 100
@@ -32029,9 +32102,7 @@ class QuickBuildOverview(QWidget):
     def change(self, qb):
         category, slot, flags = self.assignments[qb]
         dialog = ChangeDialog(self, qb + 1, category, slot, flags, *self.cc.get(qb, (0, 0)))
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        self.apply_change(qb, *dialog.result_values(), *dialog.cc_values())
+        run_dialog(dialog, lambda: self.apply_change(qb, *dialog.result_values(), *dialog.cc_values()))
 
     def apply_change(self, qb, category, slot, flags, cc_keycode=0, cc_channel=0):
         """Send one QuickBuild's new assignment; returns whether the keyboard took it."""
@@ -32106,6 +32177,7 @@ from widgets.keyboard_widget import KeyboardWidget2, KeyboardWidgetSimple, Keybo
 from editor.basic_editor import BasicEditor
 from widgets.clickable_label import ClickableLabel
 from util import tr
+from web_dialogs import ask_question, ask_colour
 from vial_device import VialKeyboard
 from protocol.constants import CMD_VIA_VIAL_PREFIX, CMD_VIAL_LAYER_RGB_SAVE, CMD_VIAL_LAYER_RGB_LOAD, \
     CMD_VIAL_LAYER_RGB_ENABLE, CMD_VIAL_LAYER_RGB_GET_STATUS, CMD_VIAL_CUSTOM_ANIM_SET_PARAM, \
@@ -33784,6 +33856,44 @@ class RescanButtonHandler(BasicHandler):
             from PyQt5.QtWidgets import QMessageBox, QApplication
             from PyQt5.QtCore import QTimer
             
+            # (Each step below runs when the message before it is closed: the web
+            # build cannot wait on a message box, see web_dialogs.)
+            def emergency(e):
+                print(f"Error during application restart/shutdown: {e}")
+                # Emergency shutdown
+                sys.exit(1)
+
+            def shut_down(_answer):
+                try:
+                    # Shutdown the application
+                    print("Shutting down application...")
+                    QApplication.quit()
+                    sys.exit(0)
+                except Exception as e:
+                    emergency(e)
+
+            def fall_back(restart_error):
+                try:
+                    print(f"Could not restart application: {restart_error}")
+
+                    # Fall back to shutdown with message
+                    ask_question(None, "LED Rescan Complete - Please Restart",
+                                 "LED positions have been rescanned successfully.\n\n"
+                                 "Please manually restart the application to ensure "
+                                 "all RGB settings are properly refreshed.\n\n"
+                                 "The application will now close.",
+                                 QMessageBox.Ok, shut_down, icon=QMessageBox.Information)
+                except Exception as e:
+                    emergency(e)
+
+            def restart(_answer):
+                try:
+                    # Close current instance and restart
+                    QApplication.quit()
+                    os.execv(executable, [executable] + args[1:])
+                except Exception as restart_error:
+                    fall_back(restart_error)
+
             # Try to restart the application
             try:
                 print("Attempting to restart application...")
@@ -33793,36 +33903,13 @@ class RescanButtonHandler(BasicHandler):
                 args = sys.argv
                 
                 # Show message about restart
-                msg = QMessageBox()
-                msg.setWindowTitle("LED Rescan Complete")
-                msg.setText("LED positions have been rescanned.\nThe application will now restart to refresh all settings.")
-                msg.setStandardButtons(QMessageBox.Ok)
-                msg.setIcon(QMessageBox.Information)
-                msg.exec_()
-                
-                # Close current instance and restart
-                QApplication.quit()
-                os.execv(executable, [executable] + args[1:])
-                
+                ask_question(None, "LED Rescan Complete",
+                             "LED positions have been rescanned.\nThe application will now restart to refresh all settings.",
+                             QMessageBox.Ok, restart, icon=QMessageBox.Information)
+
             except Exception as restart_error:
-                print(f"Could not restart application: {restart_error}")
-                
-                # Fall back to shutdown with message
-                msg = QMessageBox()
-                msg.setWindowTitle("LED Rescan Complete - Please Restart")
-                msg.setText("LED positions have been rescanned successfully.\n\n"
-                           "Please manually restart the application to ensure "
-                           "all RGB settings are properly refreshed.\n\n"
-                           "The application will now close.")
-                msg.setStandardButtons(QMessageBox.Ok)
-                msg.setIcon(QMessageBox.Information)
-                msg.exec_()
-                
-                # Shutdown the application
-                print("Shutting down application...")
-                QApplication.quit()
-                sys.exit(0)
-                
+                fall_back(restart_error)
+
         except Exception as e:
             print(f"Error during application restart/shutdown: {e}")
             # Emergency shutdown
@@ -34295,10 +34382,7 @@ class PerKeyRGBHandler(BasicHandler):
         rgb = self.hsv_to_rgb(h, s, v)
         current_color = QColor(rgb[0], rgb[1], rgb[2])
 
-        # Open color dialog
-        color = QColorDialog.getColor(current_color, None, tr("RGBConfigurator", "Select Color"))
-
-        if color.isValid():
+        def on_colour(color):
             # Convert RGB to HSV (0-255 range)
             h, s, v = self.rgb_to_hsv(color.red(), color.green(), color.blue())
 
@@ -34312,6 +34396,9 @@ class PerKeyRGBHandler(BasicHandler):
             # Update displays
             self.update_palette_display()
             self.update_keyboard_display()
+
+        # Open color dialog
+        ask_colour(None, current_color, tr("RGBConfigurator", "Select Color"), on_colour)
 
     def update_palette_selection(self):
         """Update the visual selection state of palette buttons with borders and opacity"""
@@ -36349,8 +36436,7 @@ class AdvancedKeyLightingHandler(QObject):
         h, s, v, blink = self.state_data[state_idx]
         current_color = self._hsv_to_qcolor(h, s, v)
 
-        color = QColorDialog.getColor(current_color, None, "Select Color")
-        if color.isValid():
+        def on_colour(color):
             new_h, new_s, new_v = self._qcolor_to_hsv(color)
             self.state_data[state_idx] = [new_h, new_s, new_v, blink]
             self._update_color_button(state_idx)
@@ -36363,6 +36449,8 @@ class AdvancedKeyLightingHandler(QObject):
                 self.brightness_labels[state_idx].setText(str(new_v))
             # Send to firmware immediately
             self._send_state_to_firmware(state_idx)
+
+        ask_colour(None, current_color, "Select Color", on_colour)
 
     def _on_brightness_change(self, state_idx, value):
         """Handle brightness slider change"""
@@ -37546,7 +37634,7 @@ Supports two modes:
 
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                               QComboBox, QGroupBox, QMessageBox, QFrame, QCheckBox,
-                              QSizePolicy, QScrollArea, QTabWidget, QGridLayout, QInputDialog)
+                              QSizePolicy, QScrollArea, QTabWidget, QGridLayout)
 from PyQt5.QtCore import Qt, pyqtSignal, QSize
 
 from editor.basic_editor import BasicEditor
@@ -37566,6 +37654,7 @@ from keycodes.keycodes import (KEYCODES_MACRO_BASE, KEYCODES_MACRO, KEYCODES_TAP
                                KEYCODES_LAYERS_DF, KEYCODES_LAYERS_MO, KEYCODES_LAYERS_OSL)
 from util import tr, KeycodeDisplay
 from vial_device import VialKeyboard
+from web_dialogs import ask_text, ask_yes_no
 
 
 class FilteredTabbedKeycodesNoLayers(QTabWidget):
@@ -37971,18 +38060,18 @@ class ToggleEntryUI(QWidget):
         from protocol.feature_names import get_feature_name_manager, FEATURE_TOGGLE, MAX_NAME_LENGTH
         mgr = get_feature_name_manager()
         current = mgr.get_name(FEATURE_TOGGLE, self.slot_num)
-        new_name, ok = QInputDialog.getText(
-            self, "Rename Toggle",
-            f"Name for TGL_{self.slot_num:02d} (max {MAX_NAME_LENGTH} chars):",
-            text=current
-        )
-        if ok:
+
+        def renamed(new_name):
             mgr.set_name(FEATURE_TOGGLE, self.slot_num, new_name.strip()[:MAX_NAME_LENGTH])
             display = mgr.get_name(FEATURE_TOGGLE, self.slot_num)
             self.slot_label.setText(f"<b>{display}</b>")
             self.save_btn.setEnabled(True)
             self.name_changed.emit()
             self.changed.emit()
+
+        ask_text(self, "Rename Toggle",
+                 f"Name for TGL_{self.slot_num:02d} (max {MAX_NAME_LENGTH} chars):",
+                 current, renamed)
 
     def _on_multi_key_toggled(self, checked):
         """Handle multi-key checkbox toggle"""
@@ -38461,19 +38550,17 @@ class ToggleSettingsTab(BasicEditor):
         if not self.toggle_protocol:
             return
 
-        reply = QMessageBox.question(
-            None, "Confirm Reset",
-            "Reset ALL Toggle slots to default configuration? This cannot be undone!",
-            QMessageBox.Yes | QMessageBox.No
-        )
-
-        if reply == QMessageBox.Yes:
+        def reset():
             if self.toggle_protocol.reset_all_slots():
                 QMessageBox.information(None, "Success", "All slots reset to defaults")
                 # Every slot changed on the keyboard: show them all again
                 self._reload_all_slots()
             else:
                 QMessageBox.warning(None, "Error", "Failed to reset slots")
+
+        ask_yes_no(None, "Confirm Reset",
+                   "Reset ALL Toggle slots to default configuration? This cannot be undone!",
+                   reset)
 
     def _reload_all_slots(self):
         """Read every slot from the keyboard again (after a reset of all slots
@@ -38646,10 +38733,9 @@ import ui_mode
 import time
 
 from PyQt5.QtWidgets import (QHBoxLayout, QGridLayout, QLabel, QVBoxLayout, QMessageBox, QWidget,
-                              QInputDialog,
                               QSlider, QCheckBox, QPushButton, QComboBox, QFrame,
                               QSizePolicy, QScrollArea, QTabWidget, QApplication,
-                              QInputDialog, QStyle)
+                              QStyle)
 from PyQt5.QtCore import Qt, pyqtSignal, QEvent, QSize
 from PyQt5.QtGui import QColor, QPalette, QPainter, QPen, QBrush, QFont
 
@@ -38659,6 +38745,7 @@ from widgets.square_button import SquareButton
 from widgets.range_slider import TriggerSlider, RapidTriggerSlider
 from util import tr, KeycodeDisplay
 from vial_device import VialKeyboard
+from web_dialogs import ON_WEB, ask_yes_no, ask_question, ask_choice
 # Delay (seconds) inserted between per-layer HID reads during the connect load so
 # the burst doesn't saturate the shared USB device and stall firmware MIDI output.
 # ~24 layer reads x 3ms = ~72ms added to connect — imperceptible to the user.
@@ -41665,7 +41752,9 @@ class TriggerSettingsTab(BasicEditor):
         msg.layout().addWidget(combo, 1, 1)
         msg.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
 
-        if msg.exec_() == QMessageBox.Ok:
+        def on_answer(result):
+            if result != QMessageBox.Ok:
+                return
             source_layer = combo.currentData()
             dest_layer = self.current_layer
 
@@ -41683,19 +41772,19 @@ class TriggerSettingsTab(BasicEditor):
 
             self.refresh_layer_display()
 
+        if ON_WEB:
+            # the browser cannot wait for the answer: act when the box closes
+            msg.finished.connect(on_answer)
+            msg.show()
+        else:
+            on_answer(msg.exec_())
+
     def on_copy_to_all_layers(self):
         """Copy current layer's per-key settings to all layers"""
         if not self.mode_enabled:
             return
 
-        ret = QMessageBox.question(
-            self.widget(),
-            tr("TriggerSettings", "Copy to All Layers"),
-            tr("TriggerSettings", f"Copy per-key settings from Layer {self.current_layer + 1} to all layers?"),
-            QMessageBox.Yes | QMessageBox.No
-        )
-
-        if ret == QMessageBox.Yes:
+        def do_copy():
             source_layer = self.current_layer
 
             # Copy to all layers in memory and on device
@@ -41731,6 +41820,13 @@ class TriggerSettingsTab(BasicEditor):
                        "Check the connection and try again.")
                 )
 
+        ask_yes_no(
+            self.widget(),
+            tr("TriggerSettings", "Copy to All Layers"),
+            tr("TriggerSettings", f"Copy per-key settings from Layer {self.current_layer + 1} to all layers?"),
+            do_copy
+        )
+
     def on_reset_all(self):
         """Reset all actuation/deadzone/rapid-trigger settings to default.
 
@@ -41740,53 +41836,51 @@ class TriggerSettingsTab(BasicEditor):
         command would clear velocity curves too, so we write the preserved values
         per key instead.
         """
-        ret = QMessageBox.question(
+        def do_reset():
+            # Reset the actuation-related fields in memory, PRESERVING each key's
+            # velocity_curve and the per-key-velocity flag bit (bit 1).
+            for layer in range(12):
+                for key_index in range(70):
+                    existing = self.per_key_values[layer][key_index]
+                    self.per_key_values[layer][key_index] = {
+                        'actuation': 127,                   # 2.0mm (127/255 of 4mm)
+                        'deadzone_top': 6,                  # ~0.1mm from right
+                        'deadzone_bottom': 6,               # ~0.1mm from left
+                        'velocity_curve': existing.get('velocity_curve', 0),  # preserved
+                        # Clear RT bits (0, 2) but keep the per-key-velocity flag (bit 1)
+                        'flags': existing.get('flags', 0) & 0x02,
+                        'rapidfire_press_sens': 6,          # ~0.1mm from left
+                        'rapidfire_release_sens': 6,        # ~0.1mm from right
+                        'rapidfire_velocity_mod': 0         # No modifier
+                    }
+
+            # Write the reset values to the device per key (preserving velocity
+            # curves). A progress dialog keeps the UI responsive for the 840 writes.
+            if self.device and isinstance(self.device, VialKeyboard):
+                self.reset_btn.setEnabled(False)
+                try:
+                    items = [(layer, k) for layer in range(12) for k in range(70)]
+                    failed = self._push_per_key_to_device(items)
+                    if failed:
+                        QMessageBox.warning(
+                            self.widget(),
+                            tr("TriggerSettings", "Reset Incomplete"),
+                            tr("TriggerSettings",
+                               "{} key(s) could not be written to the keyboard. "
+                               "Check the connection and try again.").format(len(failed)))
+                finally:
+                    self.reset_btn.setEnabled(self.mode_enabled)
+
+            self.refresh_layer_display()
+
+        ask_yes_no(
             self.widget(),
             tr("TriggerSettings", "Reset All"),
             tr("TriggerSettings",
                "Reset actuation (2.0mm), deadzones and rapid trigger for all keys "
                "to default?\n\nPer-key articulation is kept."),
-            QMessageBox.Yes | QMessageBox.No
+            do_reset
         )
-
-        if ret != QMessageBox.Yes:
-            return
-
-        # Reset the actuation-related fields in memory, PRESERVING each key's
-        # velocity_curve and the per-key-velocity flag bit (bit 1).
-        for layer in range(12):
-            for key_index in range(70):
-                existing = self.per_key_values[layer][key_index]
-                self.per_key_values[layer][key_index] = {
-                    'actuation': 127,                   # 2.0mm (127/255 of 4mm)
-                    'deadzone_top': 6,                  # ~0.1mm from right
-                    'deadzone_bottom': 6,               # ~0.1mm from left
-                    'velocity_curve': existing.get('velocity_curve', 0),  # preserved
-                    # Clear RT bits (0, 2) but keep the per-key-velocity flag (bit 1)
-                    'flags': existing.get('flags', 0) & 0x02,
-                    'rapidfire_press_sens': 6,          # ~0.1mm from left
-                    'rapidfire_release_sens': 6,        # ~0.1mm from right
-                    'rapidfire_velocity_mod': 0         # No modifier
-                }
-
-        # Write the reset values to the device per key (preserving velocity
-        # curves). A progress dialog keeps the UI responsive for the 840 writes.
-        if self.device and isinstance(self.device, VialKeyboard):
-            self.reset_btn.setEnabled(False)
-            try:
-                items = [(layer, k) for layer in range(12) for k in range(70)]
-                failed = self._push_per_key_to_device(items)
-                if failed:
-                    QMessageBox.warning(
-                        self.widget(),
-                        tr("TriggerSettings", "Reset Incomplete"),
-                        tr("TriggerSettings",
-                           "{} key(s) could not be written to the keyboard. "
-                           "Check the connection and try again.").format(len(failed)))
-            finally:
-                self.reset_btn.setEnabled(self.mode_enabled)
-
-        self.refresh_layer_display()
 
     def rebuild_layers(self):
         """Create layer selection buttons"""
@@ -41971,17 +42065,20 @@ class TriggerSettingsTab(BasicEditor):
                        or self.nullbind_pending_changes)
         if not has_pending:
             return
-        ret = QMessageBox.question(
+        def on_answer(ret):
+            if ret == QMessageBox.Save:
+                self.on_save()
+            else:
+                self._discard_changes()
+
+        ask_question(
             self.widget(),
             tr("TriggerSettings", "Unsaved Changes"),
             tr("TriggerSettings",
                "You have unsaved trigger/SOCD changes. Save them to the keyboard now?"),
             QMessageBox.Save | QMessageBox.Discard,
-            QMessageBox.Save)
-        if ret == QMessageBox.Save:
-            self.on_save()
-        else:
-            self._discard_changes()
+            on_answer,
+            default=QMessageBox.Save)
 
     def _discard_changes(self):
         """Throw away unsaved edits: reload everything on this tab from the
@@ -42552,13 +42649,21 @@ class TriggerSettingsTab(BasicEditor):
         new_btn = box.addButton(tr("TriggerSettings", "Save as New"), QMessageBox.AcceptRole)
         overwrite_btn = box.addButton(tr("TriggerSettings", "Overwrite"), QMessageBox.ActionRole)
         box.addButton(QMessageBox.Cancel)
-        box.exec_()
 
-        clicked = box.clickedButton()
-        if clicked == new_btn:
-            self._nullbind_save_as_new(indices)
-        elif clicked == overwrite_btn:
-            self.nullbind_overwrite_flow()
+        def on_closed(_result=None):
+            clicked = box.clickedButton()
+            if clicked == new_btn:
+                self._nullbind_save_as_new(indices)
+            elif clicked == overwrite_btn:
+                self.nullbind_overwrite_flow()
+
+        if ON_WEB:
+            # the browser cannot wait for the answer: act when the box closes
+            box.finished.connect(on_closed)
+            box.show()
+        else:
+            box.exec_()
+            on_closed()
 
     def _nullbind_save_as_new(self, indices):
         """Create a new configured group at the end of the packed list."""
@@ -42608,24 +42713,26 @@ class TriggerSettingsTab(BasicEditor):
 
         items = [f"Group {i + 1}" for i in range(count)]
         preselect = self.current_nullbind_group if self.current_nullbind_group < count else 0
-        item, ok = QInputDialog.getItem(
+        def on_choice(item):
+            if not item:
+                return
+
+            target = items.index(item)
+            self._nullbind_write_group(target, indices)
+            self.current_nullbind_group = target
+
+            self.persist_nullbind_to_device()
+            self.rebuild_nullbind_group_combo()
+            self.update_nullbind_group_view()
+            self.update_socd_selected_display()
+            self.refresh_layer_display()
+
+        ask_choice(
             self.widget(),
             tr("TriggerSettings", "Overwrite Group"),
             tr("TriggerSettings", "Select group to overwrite:"),
-            items, preselect, False
+            items, preselect, on_choice
         )
-        if not ok or not item:
-            return
-
-        target = items.index(item)
-        self._nullbind_write_group(target, indices)
-        self.current_nullbind_group = target
-
-        self.persist_nullbind_to_device()
-        self.rebuild_nullbind_group_combo()
-        self.update_nullbind_group_view()
-        self.update_socd_selected_display()
-        self.refresh_layer_display()
 
     def on_nullbind_clear_group(self):
         """Delete the current group and pack the remaining groups down."""
@@ -42637,27 +42744,26 @@ class TriggerSettingsTab(BasicEditor):
         if idx >= count:
             idx = count - 1
 
-        ret = QMessageBox.question(
+        def do_delete():
+            # Delete + pack (append a fresh empty group to keep 20 fixed slots)
+            del self.nullbind_groups[idx]
+            self.nullbind_groups.append(NullBindGroup())
+
+            new_count = self.nullbind_group_count()
+            self.current_nullbind_group = min(idx, new_count - 1) if new_count > 0 else 0
+
+            self.persist_nullbind_to_device()
+            self.rebuild_nullbind_group_combo()
+            self.update_nullbind_group_view()
+            self.update_socd_selected_display()
+            self.refresh_layer_display()
+
+        ask_yes_no(
             self.widget(),
             tr("TriggerSettings", "Delete Group"),
             tr("TriggerSettings", f"Delete Group {idx + 1} and its keys?"),
-            QMessageBox.Yes | QMessageBox.No
+            do_delete
         )
-        if ret != QMessageBox.Yes:
-            return
-
-        # Delete + pack (append a fresh empty group to keep 20 fixed slots)
-        del self.nullbind_groups[idx]
-        self.nullbind_groups.append(NullBindGroup())
-
-        new_count = self.nullbind_group_count()
-        self.current_nullbind_group = min(idx, new_count - 1) if new_count > 0 else 0
-
-        self.persist_nullbind_to_device()
-        self.rebuild_nullbind_group_combo()
-        self.update_nullbind_group_view()
-        self.update_socd_selected_display()
-        self.refresh_layer_display()
 
     def load_nullbind_groups(self):
         """Load null bind groups from keyboard, packing configured groups to the front."""
@@ -42721,7 +42827,7 @@ from PyQt5.QtWidgets import (QVBoxLayout, QPushButton, QWidget, QHBoxLayout, QLa
                            QSizePolicy, QGroupBox, QGridLayout, QComboBox, QCheckBox,
                            QFrame, QScrollArea, QSlider, QSpinBox, QButtonGroup,
                            QRadioButton, QMessageBox, QTabWidget, QListWidget, QListWidgetItem,
-                           QInputDialog, QMenu, QAction, QDialog, QDialogButtonBox,
+                           QMenu, QAction, QDialog, QDialogButtonBox,
                            QLineEdit, QApplication, QTextEdit, QStackedWidget)
 from PyQt5.QtCore import Qt, QTimer, QRect
 from PyQt5 import QtCore
@@ -42735,6 +42841,7 @@ from editor.basic_editor import BasicEditor
 from widgets.keyboard_widget import KeyboardWidgetSimple
 from themes import Theme
 from util import tr, is_hid_transfer_active
+from web_dialogs import run_dialog, ask_text, ask_question
 from vial_device import VialKeyboard
 from protocol.keyboard_comm import (
     PARAM_SPEED_PEAK_RATIO, PARAM_AFTERTOUCH_MODE, PARAM_AFTERTOUCH_CC,
@@ -45040,54 +45147,54 @@ class VelocityTab(BasicEditor):
         self._preset_menu = menu
         menu.popup(self.preset_list_widget.mapToGlobal(pos))
 
-    def rename_user_preset(self, slot_index):
+    def rename_user_preset(self, slot_index, after=None):
         """Rename a user preset via input dialog and save to keyboard"""
         current_name = self.user_curve_names[slot_index]
-        new_name, ok = QInputDialog.getText(
-            None,
-            "Rename Preset",
-            "Enter new name (max 16 chars):",
-            text=current_name
-        )
-        if not ok or not new_name.strip():
-            return
-        new_name = new_name.strip()[:16]
-        self.user_curve_names[slot_index] = new_name
-        # Update the list widget display
-        item = self.preset_list_widget.item((FACTORY_COUNT + 1) + slot_index)
-        if item:
-            item.setText(new_name)
-        # Read current preset from keyboard, then re-save with new name
-        if self.keyboard:
-            try:
-                result = self.keyboard.get_velocity_preset(slot_index)
-                if result:
-                    base_zone = result.get('base', result)
-                    points = base_zone.get('points', [[0, 0], [85, 85], [170, 170], [255, 255]])
-                    self.keyboard.set_velocity_preset(
-                        slot=slot_index,
-                        points=points,
-                        name=new_name,
-                        velocity_min=base_zone.get('velocity_min', 1),
-                        velocity_max=base_zone.get('velocity_max', 127),
-                        slow_press_time=base_zone.get('slow_press_time', 200),
-                        fast_press_time=base_zone.get('fast_press_time', 20),
-                        aftertouch_mode=base_zone.get('aftertouch_mode', 0),
-                        aftertouch_smoothness=base_zone.get('aftertouch_smoothness', 0),
-                        aftertouch_cc=base_zone.get('aftertouch_cc', 255),
-                        vibrato_sensitivity=base_zone.get('vibrato_sensitivity', 50),
-                        vibrato_decay=base_zone.get('vibrato_decay', 10),
-                        actuation_override=base_zone.get('actuation_override', False),
-                        actuation_point=base_zone.get('actuation_point', 20),
-                        speed_peak_ratio=base_zone.get('speed_peak_ratio', 1),
-                        retrigger_distance=base_zone.get('retrigger_distance', 0),
-                        at_uses_curve=base_zone.get('at_uses_curve', False),
-                        legato=base_zone.get('legato', False),
-                    )
-            except Exception as e:
-                print(f"Error saving preset name: {e}")
-        # Update keycode labels
-        self.update_velocity_keycode_labels(self.user_curve_names)
+
+        def renamed(new_name):
+            if not new_name.strip():
+                return
+            new_name = new_name.strip()[:16]
+            self.user_curve_names[slot_index] = new_name
+            # Update the list widget display
+            item = self.preset_list_widget.item((FACTORY_COUNT + 1) + slot_index)
+            if item:
+                item.setText(new_name)
+            # Read current preset from keyboard, then re-save with new name
+            if self.keyboard:
+                try:
+                    result = self.keyboard.get_velocity_preset(slot_index)
+                    if result:
+                        base_zone = result.get('base', result)
+                        points = base_zone.get('points', [[0, 0], [85, 85], [170, 170], [255, 255]])
+                        self.keyboard.set_velocity_preset(
+                            slot=slot_index,
+                            points=points,
+                            name=new_name,
+                            velocity_min=base_zone.get('velocity_min', 1),
+                            velocity_max=base_zone.get('velocity_max', 127),
+                            slow_press_time=base_zone.get('slow_press_time', 200),
+                            fast_press_time=base_zone.get('fast_press_time', 20),
+                            aftertouch_mode=base_zone.get('aftertouch_mode', 0),
+                            aftertouch_smoothness=base_zone.get('aftertouch_smoothness', 0),
+                            aftertouch_cc=base_zone.get('aftertouch_cc', 255),
+                            vibrato_sensitivity=base_zone.get('vibrato_sensitivity', 50),
+                            vibrato_decay=base_zone.get('vibrato_decay', 10),
+                            actuation_override=base_zone.get('actuation_override', False),
+                            actuation_point=base_zone.get('actuation_point', 20),
+                            speed_peak_ratio=base_zone.get('speed_peak_ratio', 1),
+                            retrigger_distance=base_zone.get('retrigger_distance', 0),
+                            at_uses_curve=base_zone.get('at_uses_curve', False),
+                            legato=base_zone.get('legato', False),
+                        )
+                except Exception as e:
+                    print(f"Error saving preset name: {e}")
+            # Update keycode labels
+            self.update_velocity_keycode_labels(self.user_curve_names)
+            if after:
+                after()
+
+        ask_text(None, "Rename Preset", "Enter new name (max 16 chars):", current_name, renamed)
 
     def select_preset_by_index(self, curve_index):
         """Select a preset in the list by its curve index"""
@@ -45192,14 +45299,14 @@ class VelocityTab(BasicEditor):
         if curve_index is None or curve_index < FACTORY_COUNT:
             return
         slot_index = curve_index - FACTORY_COUNT
-        self.rename_user_preset(slot_index)
         # Update the header label after rename
-        self._update_preset_name_header(curve_index)
+        self.rename_user_preset(slot_index,
+                                after=lambda: self._update_preset_name_header(curve_index))
 
     def on_save_as_dialog(self):
         """Open a Save As dialog to pick an existing user preset slot or save as new"""
         dialog = SaveAsPresetDialog(None, self.user_curve_names, self.user_preset_configured)
-        if dialog.exec_() == QDialog.Accepted:
+        def accepted():
             slot_index = dialog.selected_slot
             name = dialog.selected_name
             if slot_index is None or name is None:
@@ -45218,6 +45325,8 @@ class VelocityTab(BasicEditor):
             self.select_preset_by_index(FACTORY_COUNT + slot_index)
             self._update_preset_name_header(FACTORY_COUNT + slot_index)
             self._apply_preset_to_keyboard(FACTORY_COUNT + slot_index)
+
+        run_dialog(dialog, accepted)
 
     # Factory preset settings table - must match firmware factory_preset_zones[] in orthomidi5x14.c
     # Each factory curve has its own velocity range, press times, and other zone settings.
@@ -45471,42 +45580,39 @@ class VelocityTab(BasicEditor):
             return
 
         name = self.user_curve_names[slot_index]
-        reply = QMessageBox.question(
-            None,
-            "Delete Preset",
-            "Delete preset '{}'?".format(name),
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
-        )
-        if reply != QMessageBox.Yes:
-            return
+        def answered(reply):
+            if reply != QMessageBox.Yes:
+                return
 
-        try:
-            # Write an empty preset (blank name = unconfigured)
-            self.keyboard.set_velocity_preset(
-                slot=slot_index,
-                points=[[0, 0], [85, 85], [170, 170], [255, 255]],
-                name="",
-                velocity_min=1, velocity_max=127,
-                slow_press_time=200, fast_press_time=20,
-                aftertouch_mode=0, aftertouch_smoothness=0, aftertouch_cc=255,
-                vibrato_sensitivity=50, vibrato_decay=10,
-                actuation_override=False, actuation_point=20,
-                speed_peak_ratio=1, retrigger_distance=0,
-            )
-            # Update local state
-            self.user_preset_configured[slot_index] = False
-            self.user_curve_names[slot_index] = "User {}".format(slot_index + 1)
-            item = self.preset_list_widget.item((FACTORY_COUNT + 1) + slot_index)
-            if item:
-                item.setText(self.user_curve_names[slot_index])
-                item.setHidden(True)
-            # Hide separator if no configured presets remain
-            if not any(self.user_preset_configured):
-                self.user_presets_separator.setHidden(True)
-            self.update_velocity_keycode_labels(self.user_curve_names)
-        except Exception as e:
-            QMessageBox.warning(None, "Delete Failed", "Error deleting preset: {}".format(e))
+            try:
+                # Write an empty preset (blank name = unconfigured)
+                self.keyboard.set_velocity_preset(
+                    slot=slot_index,
+                    points=[[0, 0], [85, 85], [170, 170], [255, 255]],
+                    name="",
+                    velocity_min=1, velocity_max=127,
+                    slow_press_time=200, fast_press_time=20,
+                    aftertouch_mode=0, aftertouch_smoothness=0, aftertouch_cc=255,
+                    vibrato_sensitivity=50, vibrato_decay=10,
+                    actuation_override=False, actuation_point=20,
+                    speed_peak_ratio=1, retrigger_distance=0,
+                )
+                # Update local state
+                self.user_preset_configured[slot_index] = False
+                self.user_curve_names[slot_index] = "User {}".format(slot_index + 1)
+                item = self.preset_list_widget.item((FACTORY_COUNT + 1) + slot_index)
+                if item:
+                    item.setText(self.user_curve_names[slot_index])
+                    item.setHidden(True)
+                # Hide separator if no configured presets remain
+                if not any(self.user_preset_configured):
+                    self.user_presets_separator.setHidden(True)
+                self.update_velocity_keycode_labels(self.user_curve_names)
+            except Exception as e:
+                QMessageBox.warning(None, "Delete Failed", "Error deleting preset: {}".format(e))
+
+        ask_question(None, "Delete Preset", "Delete preset '{}'?".format(name),
+                     QMessageBox.Yes | QMessageBox.No, answered, default=QMessageBox.No)
 
     def swap_user_presets(self, slot_a, slot_b):
         """Swap two user presets on the firmware and update the GUI list."""
@@ -45599,36 +45705,33 @@ class VelocityTab(BasicEditor):
             QMessageBox.warning(None, "No Empty Slots", "All 50 user preset slots are in use.")
             return
 
-        name, ok = QInputDialog.getText(
-            None,
-            "New Preset",
-            "Preset Name:",
-            text="User {}".format(empty_slot + 1)
-        )
-        if not ok or not name.strip():
-            return
-        name = name.strip()[:16]
+        def named(name):
+            if not name.strip():
+                return
+            name = name.strip()[:16]
 
-        # Reset the editor to the factory Linear curve + its settings so the new
-        # preset starts from Linear defaults (index 2 = Linear).
-        self.curve_editor.set_points(CurveEditorWidget.FACTORY_CURVE_POINTS[2])
-        self._apply_factory_preset_settings(2)
+            # Reset the editor to the factory Linear curve + its settings so the new
+            # preset starts from Linear defaults (index 2 = Linear).
+            self.curve_editor.set_points(CurveEditorWidget.FACTORY_CURVE_POINTS[2])
+            self._apply_factory_preset_settings(2)
 
-        # Persist the Linear defaults into the empty slot
-        self.on_save_to_user_curve(empty_slot, name)
-        # Mark as configured and show in list
-        self.user_curve_names[empty_slot] = name
-        self.user_preset_configured[empty_slot] = True
-        item = self.preset_list_widget.item((FACTORY_COUNT + 1) + empty_slot)
-        if item:
-            item.setText(name)
-            item.setHidden(False)
-        self.user_presets_separator.setHidden(False)
-        self.update_velocity_keycode_labels(self.user_curve_names)
-        # Select, label, and apply the newly created preset
-        self.select_preset_by_index(FACTORY_COUNT + empty_slot)
-        self._update_preset_name_header(FACTORY_COUNT + empty_slot)
-        self._apply_preset_to_keyboard(FACTORY_COUNT + empty_slot)
+            # Persist the Linear defaults into the empty slot
+            self.on_save_to_user_curve(empty_slot, name)
+            # Mark as configured and show in list
+            self.user_curve_names[empty_slot] = name
+            self.user_preset_configured[empty_slot] = True
+            item = self.preset_list_widget.item((FACTORY_COUNT + 1) + empty_slot)
+            if item:
+                item.setText(name)
+                item.setHidden(False)
+            self.user_presets_separator.setHidden(False)
+            self.update_velocity_keycode_labels(self.user_curve_names)
+            # Select, label, and apply the newly created preset
+            self.select_preset_by_index(FACTORY_COUNT + empty_slot)
+            self._update_preset_name_header(FACTORY_COUNT + empty_slot)
+            self._apply_preset_to_keyboard(FACTORY_COUNT + empty_slot)
+
+        ask_text(None, "New Preset", "Preset Name:", "User {}".format(empty_slot + 1), named)
 
     def on_save_as_new_preset(self):
         """Save current settings as a new user preset. Prompts for name, finds first empty slot."""
@@ -45642,28 +45745,25 @@ class VelocityTab(BasicEditor):
             QMessageBox.warning(None, "No Empty Slots", "All 50 user preset slots are in use.")
             return
 
-        name, ok = QInputDialog.getText(
-            None,
-            "New Preset",
-            "Preset Name:",
-            text="User {}".format(empty_slot + 1)
-        )
-        if not ok or not name.strip():
-            return
-        name = name.strip()[:16]
+        def named(name):
+            if not name.strip():
+                return
+            name = name.strip()[:16]
 
-        self.on_save_to_user_curve(empty_slot, name)
-        # Mark as configured and show in list
-        self.user_curve_names[empty_slot] = name
-        self.user_preset_configured[empty_slot] = True
-        item = self.preset_list_widget.item((FACTORY_COUNT + 1) + empty_slot)
-        if item:
-            item.setText(name)
-            item.setHidden(False)
-        self.user_presets_separator.setHidden(False)
-        self.update_velocity_keycode_labels(self.user_curve_names)
-        # Select the newly created preset
-        self.select_preset_by_index(FACTORY_COUNT + empty_slot)
+            self.on_save_to_user_curve(empty_slot, name)
+            # Mark as configured and show in list
+            self.user_curve_names[empty_slot] = name
+            self.user_preset_configured[empty_slot] = True
+            item = self.preset_list_widget.item((FACTORY_COUNT + 1) + empty_slot)
+            if item:
+                item.setText(name)
+                item.setHidden(False)
+            self.user_presets_separator.setHidden(False)
+            self.update_velocity_keycode_labels(self.user_curve_names)
+            # Select the newly created preset
+            self.select_preset_by_index(FACTORY_COUNT + empty_slot)
+
+        ask_text(None, "New Preset", "Preset Name:", "User {}".format(empty_slot + 1), named)
 
     def on_user_curve_selected(self, slot_index):
         """Load user curve (velocity preset) from keyboard when selected in dropdown.
@@ -58477,7 +58577,7 @@ import json
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (QPushButton, QGridLayout, QHBoxLayout, QToolButton, QVBoxLayout,
-    QWidget, QScrollArea, QLabel, QGroupBox, QComboBox, QInputDialog, QCheckBox, QMessageBox,
+    QWidget, QScrollArea, QLabel, QGroupBox, QComboBox, QCheckBox, QMessageBox,
     QApplication, QDialog, QTextEdit)
 
 from keycodes.keycodes import Keycode
@@ -58491,6 +58591,7 @@ from tabbed_keycodes import keycode_filter_masked
 from util import tr
 from textbox_window import TextboxWindow
 from constants import KEY_SIZE_RATIO
+from web_dialogs import ask_text, ask_question
 
 
 class MacroTab(QVBoxLayout):
@@ -58666,12 +58767,7 @@ class MacroTab(QVBoxLayout):
         from protocol.feature_names import get_feature_name_manager, FEATURE_MACRO, MAX_NAME_LENGTH
         mgr = get_feature_name_manager()
         current = mgr.get_name(FEATURE_MACRO, self.macro_index)
-        new_name, ok = QInputDialog.getText(
-            None, "Rename Macro",
-            f"Name for M{self.macro_index} (max {MAX_NAME_LENGTH} chars):",
-            text=current
-        )
-        if ok:
+        def on_text(new_name):
             new_name = new_name.strip()[:MAX_NAME_LENGTH]
             if not new_name:
                 new_name = ""  # will revert to default
@@ -58680,6 +58776,12 @@ class MacroTab(QVBoxLayout):
             self.title_label.setText(f"<b>{display}</b>")
             self.name_changed.emit()  # trigger save enable + tab title update
             self.changed.emit()  # trigger tab title update
+
+        ask_text(
+            None, "Rename Macro",
+            f"Name for M{self.macro_index} (max {MAX_NAME_LENGTH} chars):",
+            current, on_text
+        )
 
     def _make_line(self, act):
         if self.parent.keyboard.vial_protocol < VIAL_PROTOCOL_EXT_MACROS:
@@ -58798,13 +58900,15 @@ class MacroTab(QVBoxLayout):
 
     def on_clear(self):
         """Clear macro with confirmation dialog"""
-        reply = QMessageBox.question(
+        def on_answer(reply):
+            if reply == QMessageBox.Yes:
+                self.clear()
+
+        ask_question(
             None, "Clear Macro",
             "Are you sure you want to clear all actions in this macro?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            QMessageBox.Yes | QMessageBox.No, on_answer, default=QMessageBox.No
         )
-        if reply == QMessageBox.Yes:
-            self.clear()
 
     def on_move(self, obj, offset):
         if offset == 0:
@@ -59734,8 +59838,7 @@ class MainWindow(QMainWindow):
             try:
                 with open(dialog.selectedFiles()[0], "rb") as inf:
                     data = inf.read()
-                self.keymap_editor.restore_layout(data)
-                self.rebuild()
+                self.keymap_editor.restore_layout(data, after=self.rebuild)
             except Exception as e:
                 # Malformed/hand-edited/wrong-version .vil: report instead of
                 # crashing (JSON decode error, missing keys, bad keycodes).
@@ -178195,7 +178298,11 @@ written once:
 
     run_dialog(dlg, on_accept)                      a dialog of one's own, with OK / Cancel
     ask_yes_no(parent, title, text, on_yes)         a Yes / No question
+    ask_question(parent, title, text, buttons, on_answer)     a question with other buttons
     ask_text(parent, title, label, text, on_text)   a line of text to type
+    ask_number(parent, title, label, value, minimum, maximum, step, on_number)
+    ask_choice(parent, title, label, items, current, on_choice)     one of a list
+    ask_colour(parent, initial, title, on_colour)   the colour picker
 
 (webmain.py makes any remaining plain exec_() safe on the web, but with its answer lost. Use these
 wherever the answer matters.)"""
@@ -178236,6 +178343,75 @@ def ask_yes_no(parent, title, text, on_yes):
         return
     if QMessageBox.question(parent, title, text, QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
         on_yes()
+
+
+def ask_question(parent, title, text, buttons, on_answer, icon=QMessageBox.Question, default=None):
+    """A question with any set of standard buttons (say Save | Discard | Cancel); calls
+    on_answer(the button pressed, one of QMessageBox.Save and so on). Closing the box without
+    choosing gives the Cancel / No / Close button if there is one, as Qt does."""
+    box = QMessageBox(icon, title, text, buttons, parent)
+    if default is not None:
+        box.setDefaultButton(default)
+    if ON_WEB:
+        box.finished.connect(lambda result: on_answer(result))
+        _show(box)
+        return
+    on_answer(box.exec_())
+
+
+def ask_number(parent, title, label, value, minimum, maximum, step, on_number):
+    """Asks for a whole number; calls on_number(it) unless cancelled."""
+    if ON_WEB:
+        box = QInputDialog(parent)
+        box.setInputMode(QInputDialog.IntInput)
+        box.setWindowTitle(title)
+        box.setLabelText(label)
+        box.setIntRange(minimum, maximum)
+        box.setIntStep(step)
+        box.setIntValue(value)
+        box.accepted.connect(lambda: on_number(box.intValue()))
+        _show(box)
+        return
+    number, ok = QInputDialog.getInt(parent, title, label, value, minimum, maximum, step)
+    if ok:
+        on_number(number)
+
+
+def ask_choice(parent, title, label, items, current, on_choice):
+    """Asks for one of `items` (a list of strings; `current` is the index shown first);
+    calls on_choice(the string chosen) unless cancelled."""
+    if ON_WEB:
+        box = QInputDialog(parent)
+        box.setInputMode(QInputDialog.TextInput)
+        box.setWindowTitle(title)
+        box.setLabelText(label)
+        box.setComboBoxItems(list(items))
+        box.setComboBoxEditable(False)
+        if 0 <= current < len(items):
+            box.setTextValue(items[current])
+        box.accepted.connect(lambda: on_choice(box.textValue()))
+        _show(box)
+        return
+    chosen, ok = QInputDialog.getItem(parent, title, label, list(items), current, False)
+    if ok:
+        on_choice(chosen)
+
+
+def ask_colour(parent, initial, title, on_colour):
+    """The colour picker; calls on_colour(the QColor chosen) unless cancelled."""
+    from PyQt5.QtWidgets import QColorDialog
+    if ON_WEB:
+        box = QColorDialog(initial, parent)
+        if title:
+            box.setWindowTitle(title)
+        # (the web has no native colour picker for Qt to borrow)
+        box.setOption(QColorDialog.DontUseNativeDialog, True)
+        box.colorSelected.connect(on_colour)
+        _show(box)
+        return
+    colour = QColorDialog.getColor(initial, parent, title) if title else QColorDialog.getColor(initial, parent)
+    if colour.isValid():
+        on_colour(colour)
 
 
 def ask_text(parent, title, label, text, on_text):
@@ -242095,6 +242271,7 @@ from PyQt5.QtCore import Qt, QPoint, QPointF, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QPainterPath, QPolygonF, QPalette
 
 from util import tr
+from web_dialogs import run_dialog
 
 
 class CurveEditorWidget(QWidget):
@@ -242296,13 +242473,15 @@ class CurveEditorWidget(QWidget):
     def on_save_to_user_clicked(self):
         """Show dialog to save current curve to a user slot"""
         dialog = SaveToUserDialog(self, self.user_curve_names)
-        if dialog.exec_() == QDialog.Accepted:
+        def accepted():
             slot_index = dialog.get_selected_slot()
             slot_name = dialog.get_curve_name()
             if slot_index >= 0 and slot_index < 50:
                 # Cache the curve locally so it persists when switching presets
                 self.cache_user_curve(slot_index, self.points)
                 self.save_to_user_requested.emit(slot_index, slot_name)
+
+        run_dialog(dialog, accepted)
 
     def cache_user_curve(self, slot_index, points):
         """Cache a user curve locally for quick access when switching presets"""
