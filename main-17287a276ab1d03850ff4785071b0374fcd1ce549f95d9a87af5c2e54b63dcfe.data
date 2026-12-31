@@ -722,6 +722,121 @@ def interval_octave_to_flat_semitones(interval, octave):
 
 
 # =============================================================================
+# ARP SCALE LOCK
+# =============================================================================
+# A scale-locked arp counts its notes in steps of a key's scale instead of
+# semitones, so the same arp gives C E G on a C and D F A on a D (C major).
+# The keyboard keeps the lock in one extra entry at the front of the arp's
+# notes, on step 255 (no pattern is that long, so it never sounds):
+#   velocity field: bit 6 = locked, bits 0-3 = key (0 = C)
+#   note byte:      scale number, in the order of ARP_LOCK_SCALES
+# This editor shows a locked arp as the semitones it plays when the key note
+# itself is held; the conversions below go between the two forms.
+
+ARP_LOCK_STEP = 255
+ARP_LOCK_KEYS = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+# (name in the Scale box, semitones above the key) - the keyboard's order
+ARP_LOCK_SCALES = [
+    ('Major', [0, 2, 4, 5, 7, 9, 11]),
+    ('Minor', [0, 2, 3, 5, 7, 8, 10]),
+    ('Dorian', [0, 2, 3, 5, 7, 9, 10]),
+    ('Phrygian', [0, 1, 3, 5, 7, 8, 10]),
+    ('Lydian', [0, 2, 4, 6, 7, 9, 11]),
+    ('Mixolydian', [0, 2, 4, 5, 7, 9, 10]),
+    ('Locrian', [0, 1, 3, 5, 6, 8, 10]),
+    ('Harmonic Minor', [0, 2, 3, 5, 7, 8, 11]),
+    ('Melodic Minor', [0, 2, 3, 5, 7, 9, 11]),
+    ('Pentatonic Major', [0, 2, 4, 7, 9]),
+    ('Pentatonic Minor', [0, 3, 5, 7, 10]),
+    ('Blues', [0, 3, 5, 6, 7, 10]),
+    ('Whole Tone', [0, 2, 4, 6, 8, 10]),
+    ('Chromatic', list(range(12))),
+]
+
+
+def arp_lock_scale_index(name):
+    """The keyboard's number for a scale name, or None if it has no such scale"""
+    for i, (scale_name, _) in enumerate(ARP_LOCK_SCALES):
+        if scale_name == name:
+            return i
+    return None
+
+
+def arp_lock_split(notes):
+    """Take the lock entry off the front of an arp's notes as read from the
+    keyboard. Returns (lock, notes): lock is None when there is no entry,
+    else {'on', 'key', 'scale'}. Entries on step 255 anywhere else are dropped
+    (they cannot sound)."""
+    lock = None
+    rest = []
+    for i, note in enumerate(notes):
+        if note.get('timing_16ths', 0) != ARP_LOCK_STEP:
+            rest.append(note)
+            continue
+        if i == 0:
+            flags = note.get('velocity', 0) // 2
+            scale = abs(note.get('note_index', 0)) + 16 * (note.get('octave_offset', 0) & 0x0F)
+            lock = {'on': bool(flags & 0x40), 'key': (flags & 0x0F) % 12,
+                    'scale': scale if scale < len(ARP_LOCK_SCALES) else 0}
+    return lock, rest
+
+
+def arp_lock_entry(on, key, scale):
+    """The lock entry, as a note for pack_note_data"""
+    flags = (0x40 if on else 0) | (key % 12)
+    return {'timing_16ths': ARP_LOCK_STEP, 'velocity': flags * 2, 'note_index': scale & 0x0F,
+            'octave_offset': 0, 'is_tie': False}
+
+
+def arp_locked_to_semitones(notes, scale):
+    """Notes of a locked arp (scale steps) as semitones from the key note"""
+    tones = ARP_LOCK_SCALES[scale][1]
+    n = len(tones)
+    out = []
+    for note in notes:
+        steps = note.get('note_index', 0) + n * note.get('octave_offset', 0)
+        flat = tones[steps % n] + 12 * (steps // n)
+        interval, octave = flat_semitones_to_interval_octave(flat)
+        note = dict(note)
+        note['note_index'] = note['semitone_offset'] = interval
+        note['octave_offset'] = octave
+        out.append(note)
+    return out
+
+
+def arp_semitones_to_locked(notes, scale):
+    """Notes as semitones from the key note -> scale steps, as the keyboard
+    stores them. A note off the scale goes to the nearest scale note (the lower
+    one when two are as near), as the keyboard does when the lock is switched
+    on. Two notes of a step that become the same are kept once."""
+    tones = ARP_LOCK_SCALES[scale][1]
+    n = len(tones)
+    out, seen = [], set()
+    for note in notes:
+        flat = note.get('note_index', 0) + 12 * note.get('octave_offset', 0)
+        octave, rest = flat // 12, flat % 12
+        best, best_d = 0, 255
+        for j, tone in enumerate(tones):
+            d = abs(tone - rest)
+            if d < best_d:
+                best_d, best = d, j
+        if 12 - rest < best_d:              # nearer the next octave's first note
+            best, octave = 0, octave + 1
+        steps = best + n * octave
+        key = (note.get('timing_16ths', 0), steps)
+        if key in seen:
+            continue
+        seen.add(key)
+        note = dict(note)
+        note['octave_offset'] = max(-8, min(7, steps // n))
+        note['note_index'] = steps - (steps // n) * n
+        note.pop('semitone_offset', None)
+        note['is_tie'] = False
+        out.append(note)
+    return out
+
+
+# =============================================================================
 # GRID-BASED INTERFACE WIDGETS (for Basic Tab)
 # =============================================================================
 
@@ -1347,6 +1462,7 @@ class BasicStepSequencerGrid(QWidget):
         note_label.clicked.connect(lambda checked, r=row_idx: self.edit_note_row(r))
         note_layout.addWidget(note_label)
 
+        self._add_mute_button(note_layout, note_index, octave)
         note_widget.setLayout(note_layout)
         self.grid_layout.addWidget(note_widget, row_idx + 2, 1)  # Row offset +2 for headers, col 1
         row_data['note_widget'] = note_widget
@@ -1548,6 +1664,7 @@ class BasicStepSequencerGrid(QWidget):
             note_label.clicked.connect(lambda checked, r=row_idx: self.edit_note_row(r))
             note_layout.addWidget(note_label)
 
+            self._add_mute_button(note_layout, row_data['note'], row_data['octave'])
             note_widget.setLayout(note_layout)
             self.grid_layout.addWidget(note_widget, row_idx + 2, 1)  # Row offset +2, col 1
             row_data['note_widget'] = note_widget
@@ -1650,6 +1767,41 @@ class BasicStepSequencerGrid(QWidget):
 
         run_dialog(popup, accepted)
 
+    # ---- Classic View rows (the keyboard's grid): order, empty rows, mutes ------
+
+    def set_classic_rows(self, rows, meta=None):
+        """rows: [(note_index, octave, muted)] in the keyboard's order, taken up
+        by the next set_grid_data in place of the rows shown now; None = the
+        sequence has no row list. meta: {'notes': bool, 'dyn': bool}."""
+        self._classic_rows = None if rows is None else list(rows)
+        self.classic_meta = dict(meta) if meta else {}
+        if rows is None:
+            self.row_mutes = {}
+
+    def classic_rows(self):
+        """[(note_index, octave, muted)] for the rows as shown."""
+        mutes = getattr(self, 'row_mutes', {})
+        return [(r['note'], r['octave'], bool(mutes.get((r['note'], r['octave']), False)))
+                for r in self.rows]
+
+    def _add_mute_button(self, layout, note_index, octave):
+        """The row's mute button (the Classic View on the keyboard has one per row)"""
+        btn = QPushButton("M")
+        btn.setCheckable(True)
+        btn.setFixedSize(20, 20)
+        btn.setToolTip("Mute this row. On the keyboard: the row's mute key in Classic View.")
+        btn.setStyleSheet("QPushButton { font-weight: bold; border-radius: 3px; }"
+                          "QPushButton:checked { background-color: #c0392b; color: white; }")
+        key = (note_index, octave)
+        btn.setChecked(bool(getattr(self, 'row_mutes', {}).get(key, False)))
+
+        def toggled(on, key=key):
+            if not hasattr(self, 'row_mutes'):
+                self.row_mutes = {}
+            self.row_mutes[key] = bool(on)
+        btn.toggled.connect(toggled)
+        layout.addWidget(btn)
+
     def get_grid_data(self, rate_16ths=16):
         """Get grid data as list of notes with timing
 
@@ -1700,6 +1852,14 @@ class BasicStepSequencerGrid(QWidget):
                     'is_tie': getattr(cell, 'is_tie', False)
                 })
             existing_rows_config.append(row_config)
+
+        # A row list from the keyboard's Classic View (order, empty rows, mutes)
+        # replaces the rows shown now: they belong to whatever was here before.
+        classic = getattr(self, '_classic_rows', None)
+        if classic is not None:
+            self._classic_rows = None
+            existing_rows_config = [{'note': n, 'octave': o, 'cells_state': []} for n, o, _ in classic]
+            self.row_mutes = {(n, o): bool(m) for n, o, m in classic}
 
         # Group notes by (note_index, octave) to create rows
         note_groups = {}
@@ -1819,6 +1979,7 @@ class BasicStepSequencerGrid(QWidget):
             note_label.clicked.connect(lambda checked, r=row_idx: self.edit_note_row(r))
             note_layout.addWidget(note_label)
 
+            self._add_mute_button(note_layout, note_idx, octave)
             note_widget.setLayout(note_layout)
             self.grid_layout.addWidget(note_widget, row_idx + 2, 1)  # Row offset +2 for headers, col 1
             row_data['note_widget'] = note_widget
@@ -1919,8 +2080,24 @@ class BasicArpeggiatorGrid(QWidget):
         for scale_name in self.scale_definitions.keys():
             self.combo_scale.addItem(scale_name)
         self.combo_scale.setCurrentText('Chromatic')
-        self.combo_scale.setToolTip("Select scale to highlight intervals")
+        self.combo_scale.setToolTip("Select scale to highlight intervals. With Scale lock on, "
+                                    "it is the scale the keyboard keeps the arp in.")
         self.combo_scale.currentTextChanged.connect(self.on_scale_changed)
+
+        # Scale lock (the editor shows these in the rail, under the scale)
+        self.chk_lock = QCheckBox("Scale lock")
+        self.chk_lock.setToolTip("The keyboard keeps this arp inside the key and scale: in C major the same "
+                                 "pattern plays C E G on a C and D F A on a D.\n"
+                                 "The grid shows what plays when the key note itself is held. "
+                                 "Notes off the scale move to the nearest scale note when you save.")
+        self.combo_key = ArrowComboBox()
+        self.combo_key.setMaximumHeight(30)
+        for key_name in ARP_LOCK_KEYS:
+            self.combo_key.addItem(key_name)
+        self.combo_key.setToolTip("The key the scale lock is in")
+        self.combo_key.setEnabled(False)
+        self.chk_lock.toggled.connect(self.combo_key.setEnabled)
+        self.chk_lock.toggled.connect(lambda _on: self.dataChanged.emit())
 
         # Octave color legend note (the editor shows it in the rail, under the scale)
         self.legend_label = QLabel("Octave colors use theme-relative hue shifts (0 = root, ±1-4 = shifted hues)")
@@ -3471,6 +3648,15 @@ class Arpeggiator(BasicEditor):
         self.spin_default_velocity.valueChanged.connect(self.on_default_velocity_changed)
         field("Velocity", self.spin_default_velocity)
 
+        if not with_mode:
+            # Step sequencer: how the keyboard's Classic View sets a new step's velocity
+            self.chk_dyn_velocity = QCheckBox("Dynamic")
+            self.chk_dyn_velocity.setToolTip(
+                "Classic View on the keyboard: a new step takes the velocity of your key press\n"
+                "instead of a fixed one. Steps added here use the Velocity above.")
+            self.chk_dyn_velocity.toggled.connect(self._on_dyn_velocity_toggled)
+            field("Step velocity", self.chk_dyn_velocity)
+
     def _build_entry_body(self, layout, side_tabs, basic_grid):
         """Lay out a preset under its name: a slot for the toolbar row, then the
         settings rail on the left of the Basic/Advanced tabs. Returns the two
@@ -3498,10 +3684,23 @@ class Arpeggiator(BasicEditor):
             combo_scale.setStyleSheet(RAIL_COMBO_STYLE)
             rail_column.addWidget(QLabel("Scale"))
             rail_column.addWidget(combo_scale)
+            chk_lock = getattr(basic_grid, 'chk_lock', None)
+            if chk_lock is not None:
+                rail_column.addSpacing(4)
+                rail_column.addWidget(chk_lock)
+                basic_grid.combo_key.setStyleSheet(RAIL_COMBO_STYLE)
+                key_row = QHBoxLayout()
+                key_row.setContentsMargins(0, 0, 0, 0)
+                key_row.addWidget(QLabel("Key"))
+                key_row.addWidget(basic_grid.combo_key, 1)
+                rail_column.addLayout(key_row)
             rail_column.addSpacing(8)
             rail_column.addWidget(basic_grid.legend_label)
-            # the scale dims columns of the Basic grid only
-            side_tabs.currentChanged.connect(lambda tab, combo=combo_scale: combo.setEnabled(tab == 0))
+            # the scale dims columns of the Basic grid only; with the lock on it
+            # is part of the arp, whichever tab shows
+            side_tabs.currentChanged.connect(
+                lambda tab, combo=combo_scale, grid=basic_grid:
+                combo.setEnabled(tab == 0 or bool(getattr(grid, 'chk_lock', None) and grid.chk_lock.isChecked())))
         rail_column.addStretch(1)
 
         body.addWidget(rail_holder)
@@ -3694,6 +3893,7 @@ class Arpeggiator(BasicEditor):
             entry['side_tabs'].currentChanged.connect(self.on_tab_changed)
             self._listening_entry = entry
         self.basic_grid = entry['basic_grid']
+        self._show_classic_meta()
         self.step_layout = entry['step_layout']
         self.step_widgets = entry['step_widgets']
         self.tabs = entry['side_tabs']
@@ -4013,7 +4213,35 @@ class Arpeggiator(BasicEditor):
         self.preset_data = self.clipboard_preset.copy()
         self.preset_data['steps'] = [step.copy() for step in self.clipboard_preset['steps']]
         self.apply_preset_data()
+        self._show_arp_lock(self.preset_data.get('lock'))
         self.update_status("Preset pasted from clipboard")
+
+    def _arp_lock_from_ui(self):
+        """The Scale lock controls of the preset showing: {'on', 'key', 'scale'}
+        (scale is None when the Scale box holds one the keyboard cannot lock to),
+        or None for the step sequencer."""
+        grid = getattr(self, 'basic_grid', None)
+        if self.is_step_sequencer or grid is None or not hasattr(grid, 'chk_lock'):
+            return None
+        return {'on': grid.chk_lock.isChecked(), 'key': max(0, grid.combo_key.currentIndex()),
+                'scale': arp_lock_scale_index(grid.combo_scale.currentText())}
+
+    def _show_arp_lock(self, lock):
+        """Set the Scale lock controls of the preset showing (None = no lock)"""
+        grid = getattr(self, 'basic_grid', None)
+        if self.is_step_sequencer or grid is None or not hasattr(grid, 'chk_lock'):
+            return
+        on = bool(lock and lock.get('on'))
+        grid.chk_lock.blockSignals(True)
+        grid.chk_lock.setChecked(on)
+        grid.chk_lock.blockSignals(False)
+        grid.combo_key.setEnabled(on)
+        if lock:
+            grid.combo_key.setCurrentIndex(lock.get('key', 0) % 12)
+            scale = lock.get('scale')
+            if on and scale is not None and 0 <= scale < len(ARP_LOCK_SCALES):
+                grid.combo_scale.setCurrentText(ARP_LOCK_SCALES[scale][0])
+        grid.combo_scale.setEnabled(on or not hasattr(self, 'tabs') or self.tabs.currentIndex() == 0)
 
     def gather_preset_data(self):
         """Gather current UI state into preset_data dict - preserves ALL notes including empty ones"""
@@ -4075,6 +4303,7 @@ class Arpeggiator(BasicEditor):
         self.preset_data['steps'] = all_notes
         # Note count includes ALL notes for internal tracking - firmware will filter empty ones
         self.preset_data['note_count'] = len(all_notes)
+        self.preset_data['lock'] = self._arp_lock_from_ui()   # travels with a copied preset
 
     def get_firmware_notes(self):
         """Get notes for firmware - all notes are valid (no empty placeholders exist)"""
@@ -4569,7 +4798,18 @@ class Arpeggiator(BasicEditor):
                 else:
                     self.preset_data['steps'] = []
 
+                lock = None
+                if not self.is_step_sequencer:
+                    # the scale lock's entry (an arp made in the keyboard's Arp Grid) is not a note
+                    lock, notes = arp_lock_split(self.preset_data['steps'])
+                    if lock and lock['on']:
+                        notes = arp_locked_to_semitones(notes, lock['scale'])
+                    self.preset_data['steps'] = notes
+                    self.preset_data['note_count'] = note_count = len(notes)
+                    self.preset_data['lock'] = lock
+
                 self.apply_preset_data()
+                self._show_arp_lock(lock)
                 # Restore the Mode dropdown from the per-preset stored value
                 # (arp only). Block signals so this doesn't fire a live SET_MODE.
                 if not self.is_step_sequencer and hasattr(self, 'combo_mode'):
@@ -4578,7 +4818,10 @@ class Arpeggiator(BasicEditor):
                         self.combo_mode.blockSignals(True)
                         self.combo_mode.setCurrentIndex(idx)
                         self.combo_mode.blockSignals(False)
-                self.update_status(f"Loaded preset {self.current_preset_id} ({note_count} notes)")
+                text = f"Loaded preset {self.current_preset_id} ({note_count} notes"
+                if lock and lock['on']:
+                    text += f", locked to {ARP_LOCK_KEYS[lock['key']]} {ARP_LOCK_SCALES[lock['scale']][0]}"
+                self.update_status(text + ")")
         else:
             error_msg = {
                 1: "Error: Invalid preset or operation failed",
@@ -4627,7 +4870,9 @@ class Arpeggiator(BasicEditor):
         self.preset_data['timing_mode'] = 0
         self.preset_data['note_value'] = 2
         self.preset_data['mode'] = 0
+        self.preset_data['lock'] = None
         self.apply_preset_data()
+        self._show_arp_lock(None)
         # An empty slot has the default play mode, not the last preset's
         if not self.is_step_sequencer and hasattr(self, 'combo_mode'):
             idx = self.combo_mode.findData(0)
@@ -4637,6 +4882,168 @@ class Arpeggiator(BasicEditor):
                 self.combo_mode.blockSignals(False)
         self.update_status(f"Preset {preset_id} is empty")
 
+    # ---- Classic View patterns: rows, mutes, more than 255 entries --------------
+
+    def _sg_config(self):
+        """The keyboard's command for sequences of any size, or None (older
+        firmware, or not connected)."""
+        if not isinstance(self.device, VialKeyboard):
+            return None
+        keyboard = self.device.keyboard
+        cached = getattr(self, '_sg_cache', None)
+        if cached is None or cached[0] is not keyboard:
+            from protocol.app_config import AppConfig
+            cached = (keyboard, AppConfig(keyboard))
+            self._sg_cache = cached
+        try:
+            return cached[1] if cached[1].supported() else None
+        except Exception:
+            return None
+
+    def _show_classic_meta(self):
+        box = getattr(self, 'chk_dyn_velocity', None)
+        if box is None:
+            return
+        meta = getattr(getattr(self, 'basic_grid', None), 'classic_meta', None) or {}
+        box.blockSignals(True)
+        box.setChecked(bool(meta.get('dyn')))
+        box.blockSignals(False)
+
+    def _on_dyn_velocity_toggled(self, on):
+        grid = getattr(self, 'basic_grid', None)
+        if grid is None:
+            return
+        meta = dict(getattr(grid, 'classic_meta', None) or {})
+        meta['dyn'] = bool(on)
+        grid.classic_meta = meta
+
+    def _load_preset_grid(self, config, preset_id):
+        """Read a user sequence of any size with its Classic View rows. False =
+        the keyboard did not answer this way; use the older commands."""
+        info = config.sg_info(preset_id - 116)
+        if info is None:
+            return False
+        if info['count'] == 0:
+            self._show_empty_preset(preset_id)
+            return True
+        raw = config.sg_read(preset_id - 116, info['count'])
+        if raw is None:
+            return False
+        rows, hits, flags0 = [], [], 0
+        for i in range(info['count']):
+            note = self.unpack_note_data(raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2])
+            if note['timing_16ths'] == 255:
+                # a row marker: only the ones at the front are rows
+                flags = note['velocity'] // 2
+                if not hits and len(rows) < 12 and 0 <= note['octave_offset'] <= 7 and note['note_index'] < 12:
+                    if not rows:
+                        flags0 = flags
+                    rows.append((note['note_index'], note['octave_offset'], bool(flags & 1)))
+                continue
+            hits.append(note)
+        grid = getattr(self, 'basic_grid', None)
+        if grid is not None and hasattr(grid, 'set_classic_rows'):
+            # no row list: show the rows its notes need, not the last preset's
+            grid.set_classic_rows(rows, {'notes': bool(flags0 & 2), 'dyn': bool(flags0 & 4)} if rows else None)
+        self._show_classic_meta()
+        self.preset_data['preset_type'] = 1
+        self.preset_data['note_count'] = len(hits)
+        self.preset_data['pattern_length_16ths'] = info['steps']
+        self.preset_data['gate_length_percent'] = info['gate']
+        self.preset_data['timing_mode'] = info['timing_mode']
+        self.preset_data['note_value'] = info['note_value']
+        self.preset_data['mode'] = 0
+        self.preset_data['steps'] = hits
+        self.apply_preset_data()
+        text = f"Loaded preset {preset_id} ({len(hits)} notes"
+        if rows:
+            text += f", {len(rows)} Classic View rows"
+        text += ")"
+        if info['open']:
+            text += ". It is open in Classic View on the keyboard: close the grid there before saving here."
+        self.update_status(text)
+        return True
+
+    def _classic_marker_rows(self, hits):
+        """The row list to save: (notes pattern, dynamic velocity, [(note,
+        octave, muted)]), or None when it cannot be a Classic View pattern
+        (more than 12 rows): it is then saved as a plain sequence."""
+        grid = getattr(self, 'basic_grid', None)
+        meta = (getattr(grid, 'classic_meta', None) or {}) if grid is not None else {}
+        base = list(grid.classic_rows()) if grid is not None and hasattr(grid, 'classic_rows') else []
+        have = {(n, o) for n, o, _ in base}
+        for hit in hits:
+            key = (hit.get('note_index', 0), hit.get('octave_offset', 0))
+            if key not in have:
+                have.add(key)
+                base.append((key[0], key[1], False))
+        notes_mode = bool(meta.get('notes'))
+        if notes_mode:
+            # one row per note name; the same note in another octave is a
+            # step's octave shift, not a row of its own
+            seen, kept = set(), []
+            for n, o, m in base:
+                if n not in seen:
+                    seen.add(n)
+                    kept.append((n, o, m))
+            base = kept
+        if not 1 <= len(base) <= 12:
+            return None
+        if any(not (0 <= n < 12 and 0 <= o <= 7) for n, o, _ in base):
+            return None
+        return notes_mode, bool(meta.get('dyn')), base
+
+    def _save_preset_grid(self, config, hits):
+        """Save a user sequence with its Classic View rows; any size the keyboard
+        takes. False = nothing sent, save the older way."""
+        preset_id = self.current_preset_id
+        if preset_id < 116:
+            return False
+        entries = bytearray()
+        rows = self._classic_marker_rows(hits)
+        if rows is not None:
+            notes_mode, dyn, row_list = rows
+            for i, (n, o, muted) in enumerate(row_list):
+                flags = 1 if muted else 0
+                if i == 0:
+                    flags |= (2 if notes_mode else 0) | (4 if dyn else 0)
+                entries += self.pack_note_data({'timing_16ths': 255, 'velocity': flags * 2,
+                                                'note_index': n, 'octave_offset': o})
+        for hit in hits:
+            entries += self.pack_note_data(hit)
+        count = len(entries) // 3
+        if count == 0:
+            return False
+        done = lambda ok: (self.debug_console.mark_operation_end(success=ok)
+                           if hasattr(self, 'debug_console') else None)
+        if count > 2040:
+            self.update_status(f"This pattern has {count} entries; the keyboard takes 2040. Remove some steps.",
+                               error=True)
+            done(False)
+            return True
+        self.update_status(f"Saving preset {preset_id} ({len(hits)} notes)...")
+        result = config.sg_write(preset_id - 116, bytes(entries),
+                                 self.preset_data['pattern_length_16ths'],
+                                 self.preset_data['gate_length_percent'],
+                                 self.preset_data.get('timing_mode', 0),
+                                 self.preset_data.get('note_value', 2))
+        if result == "ok":
+            self.update_status(f"Preset {preset_id} saved successfully!")
+            done(True)
+            self.send_hid_command(self.ARP_CMD_GET_INFO, [])
+        elif result == "open":
+            self.update_status("This sequence is open in Classic View on the keyboard. "
+                               "Close the grid there, then save again.", error=True)
+            done(False)
+        elif result == "full":
+            self.update_status("Not enough sequence memory on the keyboard for this pattern.", error=True)
+            done(False)
+        else:
+            self.update_status(f"Error: the keyboard did not take preset {preset_id}. Nothing was changed; "
+                               f"try Save again.", error=True)
+            done(False)
+        return True
+
     def load_preset(self):
         """Load preset from device via HID"""
         if hasattr(self, 'debug_console'):
@@ -4645,6 +5052,18 @@ class Arpeggiator(BasicEditor):
 
         preset_id = self.current_preset_id
         self.update_status(f"Requesting preset {preset_id} from device...")
+
+        if self.is_step_sequencer:
+            # rows and mutes shown belong to the preset being replaced
+            grid = getattr(self, 'basic_grid', None)
+            if grid is not None and hasattr(grid, 'set_classic_rows'):
+                grid.set_classic_rows(None)
+            self._show_classic_meta()
+            config = self._sg_config() if preset_id >= 116 else None
+            if config is not None and self._load_preset_grid(config, preset_id):
+                if hasattr(self, 'debug_console'):
+                    self.debug_console.mark_operation_end(success=True)
+                return
 
         # params[1] = explicit type selector (1=arp, 2=seq): arp/seq preset ID
         # ranges overlap, so the firmware cannot infer the pool from the ID alone
@@ -4740,6 +5159,25 @@ class Arpeggiator(BasicEditor):
             if hasattr(self, 'debug_console'):
                 self.debug_console.mark_operation_end(success=False)
             return
+        if self.is_step_sequencer:
+            config = self._sg_config()
+            if config is not None and self._save_preset_grid(config, firmware_notes):
+                return
+        lock = self._arp_lock_from_ui()
+        if lock and lock['on']:
+            # Scale lock: the notes go as steps of the scale, behind the lock's own entry
+            if lock['scale'] is None:
+                self.update_status("The keyboard cannot lock an arp to this scale. Pick another scale, "
+                                   "or switch Scale lock off.", error=True)
+                if hasattr(self, 'debug_console'):
+                    self.debug_console.mark_operation_end(success=False)
+                return
+            locked = arp_semitones_to_locked(firmware_notes, lock['scale'])
+            moved = len(firmware_notes) - len(locked)
+            firmware_notes = [arp_lock_entry(True, lock['key'], lock['scale'])] + locked
+            firmware_note_count = len(firmware_notes)
+            self.debug_log(f"SAVE: scale lock {ARP_LOCK_KEYS[lock['key']]} {ARP_LOCK_SCALES[lock['scale']][0]}, "
+                           f"{len(locked)} notes ({moved} merged with a note they became the same as)", "INFO")
         if firmware_note_count > 255:
             self.debug_log(f"SAVE: BLOCKED - note_count {firmware_note_count} exceeds 255", "ERROR")
             self.update_status(
@@ -14961,6 +15399,7 @@ class KeymapEditor(BasicEditor):
         submenu.setToolTip("" if state.enabled() else
                            tr("KeymapEditor", "Switch on Microtonal mode in the Microtonal tab first."))
         from microtonal import smart_layouts, how_to_play
+        import microtonal as mt
         for tuning in range(BUILTIN_COUNT + USER_SLOTS):
             scale = state.scale(tuning)
             name = tr("KeymapEditor", state.tuning_name(tuning))
@@ -14977,6 +15416,11 @@ class KeymapEditor(BasicEditor):
             own = state.layout(tuning)
             if not own.get("smart"):
                 entries.append((tr("KeymapEditor", "Your own layout"), own))
+            if mt.has_showcase(scale):
+                # a fixed layout on the top four rows (see microtonal.showcase_cells)
+                action = layouts.addAction(tr("KeymapEditor", mt.SHOWCASE_NAME))
+                action.setToolTip(tr("KeymapEditor", mt.SHOWCASE_GUIDE))
+                action.triggered.connect(lambda checked, t=tuning, n=name: self._on_showcase_preset(t, n))
             for label, chosen in entries:
                 guide = how_to_play(scale, chosen)
                 action = layouts.addAction(label)
@@ -14984,6 +15428,33 @@ class KeymapEditor(BasicEditor):
                 action.triggered.connect(
                     lambda checked, t=tuning, n=name + ": " + label, g=guide, c=chosen:
                     self._on_microtonal_preset(t, n, g, c))
+
+    def _on_showcase_preset(self, tuning, tuning_name):
+        """The 31 equal showcase layout: its four rows go on the top four rows; a
+        ticked bottom row is left as it is."""
+        import microtonal as mt
+        if self.keyboard is None or not mt.microtonal().enabled():
+            return
+        name = tuning_name + ": " + tr("KeymapEditor", mt.SHOWCASE_NAME)
+        guide = tr("KeymapEditor", mt.SHOWCASE_GUIDE)
+        self.preset_menu_btn.setText(name)
+        self.preset_menu_btn.setToolTip(guide)
+
+        def rows(selected_rows):
+            state = mt.microtonal()
+            state.use_tuning(tuning)
+            cells = mt.showcase_cells(state.root())
+            state.set_layout(tuning, dict(mt.checked_layout(state.scale(tuning), None),
+                                          style=mt.LAYOUT_CELLS, cells=cells, placed=None))
+            layer, result = self.current_layer, []
+            for row in selected_rows:
+                if row >= mt.SHOWCASE_ROWS:
+                    result.append([self.keyboard.layout.get((layer, row, col), "KC_NO") for col in range(14)])
+                else:
+                    result.append(["KC_NO" if index is None else mt.keycode_of_index(index) for index in cells[row]])
+            return result
+
+        self._apply_tuning_preset(name, guide.replace("\n", "<br>"), None, rows_of=rows)
 
     def _on_microtonal_preset(self, tuning, name, guide, chosen):
         from microtonal import microtonal
@@ -22045,16 +22516,16 @@ class MIDIswitchSettingsConfigurator(BasicEditor):
     # LCD visualisers, in the firmware's numbering (lcd_viz.h: LCD_VIZ_* - 1;
     # saved in the keyboard settings). Until the keyboard ships they are the
     # order they are listed in (lcd_viz_menu_order[], grouped by kind),
-    # renumbered as they come and go (1.1.58: 65 of them). Variants of one
+    # renumbered as they come and go (1.1.66: 65 of them). Variants of one
     # share its name with a number (Flow 1-6, Rain 1-3...).
     VIZ_NAMES = ["Ripple 1", "Ripple 2", "Kaleidoscope 1", "Kaleidoscope 2", "Kaleidoscope 3", "Kaleidoscope 4", "Kaleidoscope 5", "Kaleidoscope 6",
-                 "Kaleidoscope 7", "Kaleidoscope 8", "Pixels", "Dot to Dot", "Lines 1", "Lines 2", "Fireflies", "Flow 1",
-                 "Flow 2", "Flow 3", "Flow 4", "Flow 5", "Flow 6", "Life", "Blocks", "Tunnel",
-                 "Starfield", "Spiral 1", "Spiral 2", "Galaxy", "Spirograph", "Pulse 1", "Pulse 2", "Piano Roll 1",
-                 "Piano Roll 2", "Piano Roll 3", "Bars 1", "Bars 2", "Bars 3", "Bars 4", "Bars 5", "Rain 1",
-                 "Rain 2", "Rain 3", "Snow 1", "Snow 2", "Fireworks 1", "Fireworks 2", "Embers", "Helix 1",
-                 "Helix 2", "Helix 3", "Helix 4", "Heartbeat", "Waveform 1", "Waveform 2", "Waveform 3", "Waveform 4",
-                 "Strings 1", "Strings 2", "Strings 3", "Strings 4", "Orbits", "Chord Wheel", "Key Map", "Random Loop",
+                 "Kaleidoscope 7", "Kaleidoscope 8", "Kaleidoscope 9", "Kaleidoscope 10", "Kaleidoscope 11", "Kaleidoscope 12", "Pixels", "Dot to Dot",
+                 "Lines 1", "Lines 2", "Fireflies", "Flow 1", "Flow 2", "Flow 3", "Flow 4", "Flow 5",
+                 "Flow 6", "Life", "Blocks", "Tunnel", "Starfield", "Spiral 1", "Spiral 2", "Galaxy",
+                 "Spirograph", "Pulse 1", "Pulse 2", "Piano Roll 1", "Piano Roll 2", "Piano Roll 3", "Bars 1", "Bars 2",
+                 "Bars 3", "Bars 4", "Bars 5", "Rain 1", "Rain 2", "Rain 3", "Snow 1", "Snow 2",
+                 "Fireworks 1", "Fireworks 2", "Embers", "Helix 1", "Helix 2", "Helix 3", "Helix 4", "Heartbeat",
+                 "Waveform 1", "Waveform 2", "Waveform 3", "Waveform 4", "Orbits", "Chord Wheel", "Key Map", "Random Loop",
                  "Random BPM"]
     VIZ_MENU_ORDER = VIZ_NAMES
     VIZ_RANDOMS = (63, 64)                    # Random Loop, Random BPM (their numbers - 1)
@@ -22064,8 +22535,10 @@ class MIDIswitchSettingsConfigurator(BasicEditor):
         """The firmware's oledkeyboard value -> (style, visualiser, colour,
         minimalist). Low byte: style (0-5 keyboards / guitars, 6 Visualiser);
         bits 8-15: the visualiser; bit 16 Minimalist; bit 17 Multicolor; bit 18
-        Both (a Random picks theme or multicolour each time). Colour: 0 Theme,
-        1 Multicolor, 2 Both."""
+        Both (a Random picks theme or multicolour each time). Bits 16 and 19
+        are the layout: neither Off, 16 Minimalist, both Action Bars, 19 alone
+        Shared. Colour: 0 Theme, 1 Multicolor, 2 Both. Layout (returned as
+        "minimalist"): 0 Off, 1 Minimalist, 2 Action Bars, 3 Shared."""
         value = int(value or 0) & 0xFFFFFFFF
         if value == 12:                       # pre-5-state "Keyboard 2"
             value = 1
@@ -22078,12 +22551,15 @@ class MIDIswitchSettingsConfigurator(BasicEditor):
         colour = 2 if (value >> 18) & 1 else (value >> 17) & 1
         if colour == 2 and viz not in MIDIswitchSettingsConfigurator.VIZ_RANDOMS:
             colour = 1                        # Both is for the Randoms
-        return style, viz, colour, (value >> 16) & 1
+        bars = (value >> 19) & 1
+        minimal = (2 if bars else 1) if (value >> 16) & 1 else (3 if bars else 0)
+        return style, viz, colour, minimal
 
     def oled_keyboard_value(self):
         return ((self.oled_keyboard.currentData() or 0)
                 | ((self.viz_kind.currentData() or 0) << 8)
-                | ((self.viz_minimal.currentData() or 0) << 16)
+                | ((1 << 16) if self.viz_minimal.currentData() in (1, 2) else 0)
+                | ((1 << 19) if self.viz_minimal.currentData() in (2, 3) else 0)
                 | ((1 << 17) if self.viz_color.currentData() == 1 else 0)
                 | ((1 << 18) if self.viz_color.currentData() == 2 else 0))
 
@@ -22731,8 +23207,10 @@ class MIDIswitchSettingsConfigurator(BasicEditor):
         ])
         _card_row(loop_layout, "Live note priority", (
             "Control how macro playback interacts with live notes.\n"
-            "Off: Macro plays notes even when held live\n"
-            "On: Live notes take priority, macro skips held notes"
+            "Off: Macro plays notes even when held live, and its aftertouch\n"
+            "replaces the key's on those notes\n"
+            "On: Live notes take priority, macro skips held notes and their\n"
+            "aftertouch"
         ), self.macro_override_live_notes)
         loop_layout.setRowStretch(loop_layout.rowCount(), 1)
 
@@ -22911,10 +23389,11 @@ class MIDIswitchSettingsConfigurator(BasicEditor):
         _viz_row("Visualiser:", (
             "Which visualiser the LCD shows (LCD Settings > Viz on the keyboard).\n"
             "Ripple 1 / 2: double squares spreading / blooming where notes play\n"
-            "Kaleidoscope 1-8, mirrored or turned round the middle: 1 ripples;\n"
+            "Kaleidoscope 1-12, mirrored or turned round the middle: 1 ripples;\n"
             "2 drifting specks; 3 specks spiralling out; 4 a mosaic of tiles;\n"
-            "5 rings of tiles rippling out; 6-8 pieces of coloured glass turning\n"
-            "round the middle, shown six, four or eight ways\n"
+            "5 rings of tiles rippling out; 6-9 pieces of coloured glass turning\n"
+            "round the middle, shown six, four, eight or twelve ways; 10 specks\n"
+            "spiralling in; 11 rings of tiles closing in; 12 crosses of tiles\n"
             "Dot to Dot, Lines 1 / 2: lines across the screen\n"
             "Flow 1-6: specks drifting with trails (2 in depth, 3 into whirlpools,\n"
             "4 in swarms, 5 as smoke, 6 between magnets)\n"
@@ -22927,11 +23406,10 @@ class MIDIswitchSettingsConfigurator(BasicEditor):
             "Helix 1-4: a DNA helix turning at the tempo (across, down, \\, /)\n"
             "Waveform 1-4: lines that swell into waves as you play and quickly\n"
             "settle back to straight (3 / 4: two lines)\n"
-            "Strings 1-4: thin lines a wave runs along from where you press\n"
-            "(1 / 2 up and down, 3 / 4 across; 2 / 4 short sharp ripples)\n"
             "Key Map lights the keys you press\n"
             "Random Loop: a random one, changing each time a loop comes round\n"
-            "Random BPM: a random one, changing every 8 beats"
+            "Random BPM: a random one for 4 beats, then a new one on\n"
+            "each of the next 4"
         ), self.viz_kind)
         self.viz_color = _combo(CARD_VALUE_WIDTH, [("Screen Color", 0), ("Multicolor", 1)])
         _viz_row("Visualiser color:", (
@@ -22946,11 +23424,15 @@ class MIDIswitchSettingsConfigurator(BasicEditor):
             "the new one is in the screen color or multicolor, at random."
         ), self.viz_color)
         self.viz_kind.currentIndexChanged.connect(self._update_viz_color_items)
-        self.viz_minimal = _combo(CARD_VALUE_WIDTH, [("Off", 0), ("On", 1)])
-        _viz_row("Minimalist:", (
-            "On: the visualiser alone, on the whole screen (channel, keysplit,\n"
-            "action bars and the rest are hidden until a menu opens).\n"
-            "Off: the visualiser in the keyboard's place on the main page."
+        self.viz_minimal = _combo(CARD_VALUE_WIDTH, [("Off", 0), ("Minimalist", 1), ("Action Bars", 2), ("Shared", 3)])
+        _viz_row("Visualiser layout:", (
+            "Off: the visualiser in the keyboard's place on the main page.\n"
+            "Shared: the same, and it takes the action bars' space as well\n"
+            "while there are none.\n"
+            "Minimalist: the visualiser alone, on the whole screen (channel,\n"
+            "keysplit, action bars and the rest are hidden until a menu opens).\n"
+            "Action Bars: as Minimalist, but the action bars stay: while there\n"
+            "are any they have a strip of their own at the foot of the screen."
         ), self.viz_minimal)
         self.oled_keyboard.currentIndexChanged.connect(self._update_viz_rows)
         self._update_viz_rows()
@@ -27147,7 +27629,8 @@ class MicrotonalPage(QbPage):
         synth = QGroupBox(_t("Connecting your synth"))
         synth_box = QVBoxLayout(synth)
         synth_box.addWidget(hint_label(_t(
-            "Every note is sent on a MIDI channel of its own (2 to 16) with a pitch bend that moves it to its "
+            "Every note is sent on a MIDI channel of its own (2 to 16 unless you choose others below) with a "
+            "pitch bend that moves it to its "
             "true pitch. Easiest: switch on the synth's MPE mode and leave the bend range at ±48. A synth "
             "without MPE works too if it plays every MIDI channel with the same sound: set the bend range "
             "here to the one it uses (usually ±2). In MIDIswitch Play, tick \"Microtonal / MPE: play from "
@@ -27178,6 +27661,26 @@ class MicrotonalPage(QbPage):
                                     "pressure on the note's own channel."))
         self.pressure.currentIndexChanged.connect(self._on_setting)
         row.addWidget(self.pressure)
+        row.addStretch(1)
+        synth_box.addLayout(row)
+        # the channels the notes are spread over: how many, then which run of that many
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.channels_label = QLabel(_t("MIDI channels used"))
+        row.addWidget(self.channels_label)
+        self.channels = Combo()
+        self.channels.setToolTip(_t("How many MIDI channels the notes are spread over. It is also the most notes "
+                                    "that can sound at once (one fewer if the run includes the track's own channel)."))
+        self.channels.currentIndexChanged.connect(self._on_channel_count)
+        row.addWidget(self.channels)
+        self.channel_run = Combo()
+        self.channel_run.setMinimumContentsLength(20)
+        self.channel_run.setToolTip(_t(
+            "Which channels they are. A run that starts at channel 2 is an MPE lower zone (channel 1 is its "
+            "master); one that ends at 15 is an MPE upper zone (master 16). Any other run is not MPE: use it "
+            "for a synth that plays those channels with the same sound, and set the bend range to the synth's."))
+        self.channel_run.currentIndexChanged.connect(self._on_setting)
+        row.addWidget(self.channel_run)
         row.addStretch(1)
         synth_box.addLayout(row)
         row = QHBoxLayout()
@@ -27399,6 +27902,49 @@ class MicrotonalPage(QbPage):
             self.root.setValue(s["root"])
             self.bend.set_data(s["bend"], _t("±{} semitones"))
             self.pressure.set_data(s["pressure"], _t("Setting {}"))
+            has_choice = bool(s.get("channels_min"))
+            for widget in (self.channels_label, self.channels, self.channel_run):
+                widget.setVisible(has_choice)
+            if has_choice:
+                self.channels.clear()
+                for count in range(s["channels_min"], s["channels_max"] + 1):
+                    self.channels.addItem(_t("{} channels").format(count), count)
+                self.channels.setCurrentIndex(max(0, self.channels.findData(s["channels"])))
+                self._fill_channel_runs(s["channels"], s["first_channel"])
+
+    @staticmethod
+    def channel_run_text(count, first):
+        """ "2-16 (MPE lower zone)" : a run of channels and what kind of zone it makes."""
+        text = "{}-{}".format(first, first + count - 1)
+        if first == 2 and count <= 15:
+            text += _t(" (MPE lower zone)")
+        elif first > 2 and first + count - 1 == 15:
+            text += _t(" (MPE upper zone)")
+        else:
+            text += _t(" (not MPE)")
+        return text
+
+    def _fill_channel_runs(self, count, first):
+        """The runs of `count` channels there are, with `first` chosen (the nearest there is)."""
+        self.channel_run.clear()
+        for start in range(1, 16 - count + 2):
+            self.channel_run.addItem(self.channel_run_text(count, start), start)
+        self.channel_run.setCurrentIndex(max(0, self.channel_run.findData(min(first, 17 - count))))
+
+    def _on_channel_count(self, *_):
+        """Another number of channels: the runs are listed again (the same start kept where it
+        still fits, else the MPE run from channel 2), then it is sent."""
+        if not self.ready() or self._settings is None:
+            return
+        count = self.channels.currentData()
+        if count is None:
+            return
+        first = self.channel_run.currentData() or 2
+        if first + count - 1 > 16:
+            first = 2 if count <= 15 else 1
+        with self.quiet():
+            self._fill_channel_runs(count, first)
+        self._on_setting()
 
     # ---- the mode's settings -------------------------------------------------------
 
@@ -27408,6 +27954,9 @@ class MicrotonalPage(QbPage):
         wanted = {"enabled": self.on_switch.isChecked(), "tuning": self.tuning.currentData() or 0,
                   "root": self.root.value(), "bend": self.bend.currentData() or 48,
                   "pressure": self.pressure.currentData() or 0}
+        if self._settings.get("channels_min"):
+            wanted["channels"] = self.channels.currentData() or self._settings["channels"]
+            wanted["first_channel"] = self.channel_run.currentData() or self._settings["first_channel"]
         result = self.call("mt_set", wanted)
         if result is None:
             self.refused()
@@ -28119,9 +28668,11 @@ from editor.qb_pages.drum_machine_page import DrumMachinePage
 from editor.qb_pages.autofader_page import AutoFaderPage
 from editor.qb_pages.smartchord_page import SmartChordPage, VoiceLeadingPage
 from editor.qb_pages.smartchord_sets_page import SmartChordSetsPage
+from editor.qb_pages.backing_track_page import BackingTrackPage
+from editor.qb_pages.sequence_chain_page import SequenceChainPage
 
 __all__ = ["KeySplitPage", "DrumLivePage", "RhythmEnginePage", "DrumMachinePage", "AutoFaderPage",
-           "SmartChordPage", "VoiceLeadingPage", "SmartChordSetsPage"]
+           "SmartChordPage", "VoiceLeadingPage", "SmartChordSetsPage", "BackingTrackPage", "SequenceChainPage"]
 # SPDX-License-Identifier: GPL-2.0-or-later
 """AutoFader: forty slots, each a controller (CC) sweep that a key starts."""
 
@@ -28414,6 +28965,276 @@ class AutoFaderPage(QbPage):
         self._loader.put(slot, result)
         self._show(slot)
         self.set_status(_t("The slot is now empty."))
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Backing Track: ten buttons, each loads a preset (drums, bass, chords, pad and
+lead) into the keyboard's loops."""
+
+from PyQt5.QtWidgets import (QHBoxLayout, QVBoxLayout, QFormLayout, QGridLayout, QGroupBox, QListWidget,
+                             QLabel, QCheckBox)
+
+from editor.qb_pages.common import (QbPage, Combo, CategoryCombo, Spin, Loader, channel_combo, left,
+                                    hint_label, SECTION_STYLE)
+from protocol.app_config import BT_SLOTS, BT_UNSET, BT_RANDOM, BT_PARTS
+from util import tr
+
+KEYS = ["C / Am", "Db / Bbm", "D / Bm", "Eb / Cm", "E / C#m", "F / Dm", "Gb / Ebm", "G / Em",
+        "Ab / Fm", "A / F#m", "Bb / Gm", "B / G#m"]
+
+
+def _t(text):
+    return tr("BackingTrackPage", text)
+
+
+class BackingTrackPage(QbPage):
+
+    TITLE = "Backing Track"
+    DESCRIPTION = ("Each of the 10 buttons loads a preset into the loops: drums in loop 1, then bass, "
+                   "chords, pad and lead. Tap the button to load and play it, tap again to stop and "
+                   "start all of its loops. Pick a button on the left and set it up on the right. Every "
+                   "change is saved to the keyboard straight away.")
+
+    def build(self, layout):
+        self._slots = {}
+        self._genres = []               # (name, first, count)
+        self._count = 0
+        self._names = Loader(self, self._fetch_name, batch=10)
+        self._names.loaded.connect(self._on_name_loaded)
+
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.slot_list = QListWidget()
+        self.slot_list.setFixedWidth(210)
+        self.slot_list.setMinimumHeight(330)
+        for slot in range(BT_SLOTS):
+            self.slot_list.addItem(_t("Button {}").format(slot + 1))
+        self.slot_list.currentRowChanged.connect(self._on_slot_selected)
+        row.addWidget(self.slot_list)
+
+        right = QVBoxLayout()
+        self.slot_title = QLabel("")
+        self.slot_title.setStyleSheet(SECTION_STYLE)
+        right.addWidget(self.slot_title)
+
+        box = QGroupBox()
+        form = QFormLayout(box)
+        self.preset = CategoryCombo()
+        self.key = Combo()
+        for index, name in enumerate(KEYS):
+            self.key.addItem(name, index)
+        self.tempo = Spin(40, 240, suffix=" BPM")
+        form.addRow(_t("Preset"), self.preset)
+        form.addRow(_t("Key"), self.key)
+        form.addRow(_t("Tempo"), left(self.tempo))
+        box.setMaximumWidth(620)
+        right.addWidget(box)
+
+        parts_box = QGroupBox(_t("Parts"))
+        grid = QGridLayout(parts_box)
+        grid.setHorizontalSpacing(14)
+        for column, title in enumerate(("", _t("Plays"), _t("Octave"), _t("Channel"))):
+            grid.addWidget(QLabel(title), 0, column)
+        self.part_on, self.part_octave, self.part_channel = [], [], []
+        for index, name in enumerate(("Drums",) + BT_PARTS):
+            grid.addWidget(QLabel(_t(name)), index + 1, 0)
+            on = QCheckBox()
+            on.stateChanged.connect(self._on_edited)
+            grid.addWidget(on, index + 1, 1)
+            self.part_on.append(on)
+            if index:
+                octave = Combo()
+                for value in range(-3, 4):
+                    octave.addItem("{:+d}".format(value) if value else "0", value)
+                octave.currentIndexChanged.connect(self._on_edited)
+                grid.addWidget(octave, index + 1, 2)
+                self.part_octave.append(octave)
+            channel = channel_combo(first_is_master=False)
+            channel.currentIndexChanged.connect(self._on_edited)
+            grid.addWidget(channel, index + 1, 3)
+            self.part_channel.append(channel)
+        parts_box.setMaximumWidth(620)
+        right.addWidget(parts_box)
+
+        self.note = hint_label("")
+        right.addWidget(self.note)
+        right.addWidget(hint_label(_t(
+            "A button's chord progression, rhythms and drum grooves are changed on the keyboard: hold "
+            "the button, then Settings. To put a button on a key, use the QuickBuild tab. The keyboard "
+            "does not take changes from here while one of its own menus is open.")))
+        right.addStretch(1)
+        row.addLayout(right, 1)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        self.preset.changed.connect(self._on_preset_chosen)
+        self.key.currentIndexChanged.connect(self._on_edited)
+        self.tempo.editingFinished.connect(self._on_edited)
+
+        with self.quiet():
+            self.slot_list.setCurrentRow(0)
+        self.slot_title.setText(_t("Button {}").format(1))
+
+    # ---- names read in the background -------------------------------------------
+
+    def _fetch_name(self, index):
+        name = self.call("bt_preset_name", index)
+        if name is None:
+            return None
+        return name or _t("Preset {}").format(index + 1)
+
+    def _on_name_loaded(self, index):
+        self.preset.set_label(index, self._names.values[index])
+        for slot, button in self._slots.items():
+            if button["preset"] == index:
+                self._name_slot(slot)
+        self.note.setText(_t("Reading names from the keyboard...")
+                          if self._names.count > len(self._names.values) else "")
+
+    def _preset_name(self, preset):
+        if preset == BT_UNSET:
+            return _t("empty")
+        if preset == BT_RANDOM:
+            return _t("Random")
+        return self._names.values.get(preset) or _t("Preset {}").format(preset + 1)
+
+    def _name_slot(self, slot):
+        button = self._slots.get(slot)
+        text = _t("Button {}").format(slot + 1)
+        if button is not None:
+            text = "{}: {}".format(text, self._preset_name(button["preset"]))
+        self.slot_list.item(slot).setText(text)
+
+    # ---- data -------------------------------------------------------------------
+
+    def forget(self):
+        self._slots = {}
+        self._genres = []
+        self._count = 0
+        self._names.reset()
+        self.preset.clear()
+        self.note.setText("")
+        for slot in range(BT_SLOTS):
+            self.slot_list.item(slot).setText(_t("Button {}").format(slot + 1))
+
+    def load(self):
+        info = self.call("bt_info")
+        if info is None:
+            return False
+        if self._count != info["presets"] or not self._genres:
+            genres = []
+            for genre in range(info["genres"]):
+                reply = self.call("bt_genre", genre)
+                if reply is None:
+                    return False
+                genres.append((reply["name"], reply["first"], reply["count"]))
+            self._genres = genres
+            self._count = info["presets"]
+            self._names.reset()
+            self.preset.clear()
+            self.preset.add_item(None, _t("empty"), BT_UNSET)
+            self.preset.add_item(None, _t("Random (a different preset on every load)"), BT_RANDOM)
+            for name, first, count in genres:
+                for index in range(first, min(first + count, self._count)):
+                    self.preset.add_item(name, _t("Preset {}").format(index + 1), index)
+        self._slots = {}
+        for slot in range(BT_SLOTS):
+            button = self.call("bt_slot_get", slot)
+            if button is None:
+                return False
+            self._slots[slot] = button
+        self._names.count = self._count
+        for slot in range(BT_SLOTS):
+            preset = self._slots[slot]["preset"]
+            if preset < self._count:
+                self._names.get(preset)             # the names on show first
+            self._name_slot(slot)
+        self._show(self._slot())
+        self._names.start(self._count)
+        return True
+
+    def _slot(self):
+        return max(0, self.slot_list.currentRow())
+
+    def _show(self, slot):
+        self.slot_title.setText(_t("Button {}").format(slot + 1))
+        button = self._slots.get(slot)
+        if button is None:
+            return
+        preset = button["preset"]
+        fixed = preset not in (BT_UNSET, BT_RANDOM)      # a preset of its own, with its own settings
+        with self.quiet():
+            self.preset.set_data(preset, _t("Preset {}"))
+            self.key.set_data(button["key"], _t("Key {}"))
+            self.tempo.setValue(button["bpm"])
+            self.part_on[0].setChecked(button["drums_on"])
+            self.part_channel[0].set_data(button["drum_channel"], _t("Channel {}"))
+            for index, part in enumerate(button["parts"]):
+                self.part_on[index + 1].setChecked(part["on"])
+                self.part_octave[index].set_data(part["octave"], "{}")
+                self.part_channel[index + 1].set_data(part["channel"], _t("Channel {}"))
+        self.key.setEnabled(preset != BT_UNSET)
+        self.tempo.setEnabled(fixed)
+        for index, on in enumerate(self.part_on):
+            # a part the preset does not have cannot be switched on here
+            has = fixed and (index == 0 or button["parts"][index - 1]["rhythm"] != 0xFFFF)
+            on.setEnabled(has)
+            self.part_channel[index].setEnabled(preset != BT_UNSET)
+        for octave in self.part_octave:
+            octave.setEnabled(fixed)
+
+    # ---- the user's edits -------------------------------------------------------
+
+    def _on_slot_selected(self, row):
+        if row < 0 or self.is_quiet():
+            return
+        self._show(row)
+
+    def _on_preset_chosen(self):
+        slot = self._slot()
+        if not self.ready() or slot not in self._slots:
+            return
+        preset = self.preset.current_data()
+        if preset is None or preset == self._slots[slot]["preset"]:
+            return
+        result = self.call("bt_slot_preset", slot, preset)
+        if result is None:
+            self.refused()
+        else:
+            self._slots[slot] = result
+            self.saved()
+        self._name_slot(slot)
+        self._show(slot)
+
+    def _on_edited(self, *_):
+        slot = self._slot()
+        if not self.ready() or slot not in self._slots:
+            return
+        old = self._slots[slot]
+        if old["preset"] == BT_UNSET:
+            return
+        button = dict(old, parts=[dict(part) for part in old["parts"]])
+        if self.key.currentData() is not None:
+            button["key"] = self.key.currentData()
+        if self.part_channel[0].currentData() is not None:
+            button["drum_channel"] = self.part_channel[0].currentData()
+        for index, part in enumerate(button["parts"]):
+            if self.part_channel[index + 1].currentData() is not None:
+                part["channel"] = self.part_channel[index + 1].currentData()
+        if old["preset"] != BT_RANDOM:
+            button["bpm"] = self.tempo.value()
+            button["drums_on"] = self.part_on[0].isChecked()
+            for index, part in enumerate(button["parts"]):
+                part["on"] = self.part_on[index + 1].isChecked() and part["rhythm"] != 0xFFFF
+                if self.part_octave[index].currentData() is not None:
+                    part["octave"] = self.part_octave[index].currentData()
+        if button == old:
+            return
+        result = self.call("bt_slot_set", slot, button)
+        if result is None:
+            self.refused()
+        else:
+            self._slots[slot] = result
+            self.saved()
+        self._show(slot)
 # SPDX-License-Identifier: GPL-2.0-or-later
 """What the QuickBuild editor pages share: the page frame (title, "Read from
 keyboard", the firmware-too-old message, the status line), dropdowns and spin
@@ -29228,10 +30049,151 @@ _FOLDERS_578 = [
     ("Jazz & Swing", "Jazz", 549, 9), ("Jazz & Swing", "Swing", 558, 20),
 ]
 
+# 52 grooves added at the end of the list in December 2026 (firmware 1.1.80 on).
+_FOLDERS_616 = _FOLDERS_564 + [
+    ("Breaks & Jungle", "Amen", 564, 16),
+    ("Breaks & Jungle", "Jungle", 580, 12),
+    ("Breaks & Jungle", "Drum & Bass", 592, 12),
+    ("Breaks & Jungle", "Breaks", 604, 12),
+]
+
+# 144 modern grooves added at the end of the list in December 2026.
+_FOLDERS_760 = _FOLDERS_616 + [
+    ("Lo-Fi & Jazz Hop", "Lo-Fi", 616, 30),
+    ("Lo-Fi & Jazz Hop", "Jazz Hop", 646, 20),
+    ("Trap & Drill", "Trap", 666, 24),
+    ("Trap & Drill", "Drill", 690, 8),
+    ("Trap & Drill", "Phonk", 698, 4),
+    ("Club", "House 2", 702, 16),
+    ("Club", "Techno 2", 718, 12),
+    ("Club", "UK Garage", 730, 6),
+    ("Club", "Modern D&B", 736, 10),
+    ("Club", "Jersey Club", 746, 4),
+    ("Afro & Baile", "Afrobeats", 750, 6),
+    ("Afro & Baile", "Baile Funk", 756, 4),
+]
+
+# 24 jazz grooves added at the end of the list in December 2026.
+_FOLDERS_784 = _FOLDERS_760 + [
+    ("Jazz 2", "Brushes", 760, 4),
+    ("Jazz 2", "Medium Swing", 764, 6),
+    ("Jazz 2", "Bebop", 770, 4),
+    ("Jazz 2", "Jazz Waltz", 774, 4),
+    ("Jazz 2", "Second Line", 778, 4),
+    ("Jazz 2", "Afro 6/8", 782, 2),
+]
+
+# Every groove has an A and a B bar from here on, so the whole list is renumbered (December 2026).
+_FOLDERS_1027 = [
+    ("Pop", "Pop", 0, 35),
+    ("Pop", "Synth Pop", 35, 4),
+    ("Pop", "Ballad", 39, 10),
+    ("Pop", "Slow", 49, 22),
+    ("Pop", "Fills", 71, 21),
+    ("Rock", "Rock", 92, 46),
+    ("Rock", "Twist", 138, 10),
+    ("Rock", "Fills", 148, 22),
+    ("Funk", "Funk", 170, 58),
+    ("Funk", "Breakbeats", 228, 46),
+    ("Funk", "Fills", 274, 30),
+    ("R&B", "R&B", 304, 34),
+    ("R&B", "Fills", 338, 11),
+    ("Disco", "Disco", 349, 34),
+    ("Disco", "Fills", 383, 14),
+    ("Hip Hop", "Hip Hop", 397, 22),
+    ("Hip Hop", "West Coast", 419, 6),
+    ("Hip Hop", "Trap & Electro", 425, 6),
+    ("Electronic", "Electro", 431, 14),
+    ("Electronic", "House & Techno", 445, 18),
+    ("Electronic", "D&B & Jungle", 463, 14),
+    ("Electronic", "Dubstep/Garage", 477, 6),
+    ("Electronic", "Bass/Footwork", 483, 5),
+    ("Reggae & Ska", "Reggae", 488, 32),
+    ("Reggae & Ska", "Dub", 520, 8),
+    ("Reggae & Ska", "Ska", 528, 8),
+    ("Reggae & Ska", "Fills", 536, 18),
+    ("Latin", "Afro-Cuban", 554, 28),
+    ("Latin", "Bossa Nova", 582, 16),
+    ("Latin", "Samba", 598, 16),
+    ("Latin", "Cha-Cha", 614, 8),
+    ("Latin", "Reggaeton", 622, 6),
+    ("Latin", "Claves & Bells", 628, 5),
+    ("Latin", "Fills", 633, 26),
+    ("Blues/Shuffle", "Blues", 659, 16),
+    ("Blues/Shuffle", "Shuffle", 675, 16),
+    ("Blues/Shuffle", "Boogie", 691, 6),
+    ("Blues/Shuffle", "Fills", 697, 13),
+    ("Jazz & Swing", "Jazz", 710, 12),
+    ("Jazz & Swing", "Swing", 722, 20),
+    ("Jazz & Swing", "Fills", 742, 10),
+    ("Fills/Endings", "Drum Rolls", 752, 6),
+    ("Fills/Endings", "Endings", 758, 5),
+    ("Breaks & Jungle", "Amen", 763, 16),
+    ("Breaks & Jungle", "Jungle", 779, 12),
+    ("Breaks & Jungle", "Drum & Bass", 791, 12),
+    ("Breaks & Jungle", "Breaks", 803, 12),
+    ("Lo-Fi & Jazz Hop", "Lo-Fi", 815, 40),
+    ("Lo-Fi & Jazz Hop", "Jazz Hop", 855, 20),
+    ("Trap & Drill", "Trap", 875, 24),
+    ("Trap & Drill", "Drill", 899, 8),
+    ("Trap & Drill", "Phonk", 907, 8),
+    ("Club", "House 2", 915, 16),
+    ("Club", "Techno 2", 931, 12),
+    ("Club", "UK Garage", 943, 12),
+    ("Club", "Modern D&B", 955, 20),
+    ("Club", "Jersey Club", 975, 8),
+    ("Afro & Baile", "Afrobeats", 983, 12),
+    ("Afro & Baile", "Baile Funk", 995, 8),
+    ("Jazz 2", "Brushes", 1003, 4),
+    ("Jazz 2", "Medium Swing", 1007, 6),
+    ("Jazz 2", "Bebop", 1013, 4),
+    ("Jazz 2", "Jazz Waltz", 1017, 4),
+    ("Jazz 2", "Second Line", 1021, 4),
+    ("Jazz 2", "Afro 6/8", 1025, 2),
+]
+
+# 14 grooves in two new genres (Trance, Dream Pop) added at the end of the list in December 2026.
+_FOLDERS_1041 = _FOLDERS_1027 + [
+    ("Trance", "Trance", 1027, 10),
+    ("Dream Pop", "Dream Pop", 1037, 4),
+]
+
+# 12 synthwave grooves in a new genre added at the end of the list, 29 December 2026.
+_FOLDERS_1053 = _FOLDERS_1041 + [
+    ("Synthwave", "Synthwave", 1041, 12),
+]
+
+# 8 more dream pop grooves in a new genre (Dream Pop 2) added at the end of the list, 29 December 2026.
+_FOLDERS_1061 = _FOLDERS_1053 + [
+    ("Dream Pop 2", "Dream Pop 2", 1053, 8),
+]
+
+# 10 more trance grooves in a new genre (Trance 2) added at the end of the list, 29 December 2026.
+_FOLDERS_1071 = _FOLDERS_1061 + [
+    ("Trance 2", "Trance 2", 1061, 10),
+]
+
+# 10 techno sub-style grooves in a new genre (Techno Styles) added at the end of the list, 29 December 2026.
+_FOLDERS_1081 = _FOLDERS_1071 + [
+    ("Techno Styles", "Detroit", 1071, 2),
+    ("Techno Styles", "Dub Techno", 1073, 2),
+    ("Techno Styles", "Acid Techno", 1075, 2),
+    ("Techno Styles", "Hard Techno", 1077, 2),
+    ("Techno Styles", "Hardgroove", 1079, 2),
+]
+
+# 8 house and D&B sub-style grooves in two new genres (House Styles, D&B Styles) added at the end of the list, 29 December 2026.
+_FOLDERS_1089 = _FOLDERS_1081 + [
+    ("House Styles", "Chicago", 1081, 2),
+    ("House Styles", "Progressive", 1083, 2),
+    ("House Styles", "Bass House", 1085, 2),
+    ("D&B Styles", "Sambass", 1087, 2),
+]
+
 # The firmware does not send its folders, so the layout is picked by how many
 # patterns the keyboard reports; an unknown count uses the newest.
-PATTERN_LAYOUTS = {564: _FOLDERS_564, 578: _FOLDERS_578}
-PATTERN_CATEGORIES = _FOLDERS_564
+PATTERN_LAYOUTS = {564: _FOLDERS_564, 578: _FOLDERS_578, 616: _FOLDERS_616, 760: _FOLDERS_760, 784: _FOLDERS_784, 1027: _FOLDERS_1027, 1041: _FOLDERS_1041, 1053: _FOLDERS_1053, 1061: _FOLDERS_1061, 1071: _FOLDERS_1071, 1081: _FOLDERS_1081, 1089: _FOLDERS_1089}
+PATTERN_CATEGORIES = _FOLDERS_1089
 
 
 # The user's own step sequences can be used as drum patterns too. They are
@@ -30302,44 +31264,102 @@ from util import tr
 
 KEYS = ["C / Am", "Db / Bbm", "D / Bm", "Eb / Cm", "E / C#m", "F / Dm", "Gb / Ebm", "G / Em",
         "Ab / Fm", "A / F#m", "Bb / Gm", "B / G#m"]
-VOICE_LEADS = ["Basic", "Ascending", "Descending", "Random", "Alternating", "Tight"]
+VOICE_LEADS = ["Basic", "Ascending", "Descending", "Random", "Alternating", "Tight", "Smooth"]
 INSTRUMENTS = ["Chords", "Arp", "Bass", "Lead"]
 
 # The keyboard's own menu sorts the progressions into these folders
 # (cprog_categories[] in the firmware's chord_progressions.c): name, first, count.
-PROGRESSION_CATEGORIES = [("Basic", 0, 13), ("Medium", 13, 14), ("Hard", 27, 15), ("Jazz", 42, 20),
-                          ("Funk", 62, 20), ("Latin", 82, 20), ("R&B", 102, 20), ("Soul", 122, 20),
-                          ("Major", 142, 41), ("Minor", 183, 52), ("Modal", 235, 68)]
+PROGRESSION_CATEGORIES = [
+    ("Basic", [11, 1, 12, 4, 3, 5, 6, 10, 9, 0, 8, 2, 295, 186, 146, 297, 497, 141,
+              143, 144, 293, 496, 291, 296, 290, 386, 189, 393, 495, 292, 191, 169, 358, 294, 498, 172,
+              167, 142, 528]),
+    ("Ballad", [198, 201, 298, 15, 135, 299, 202, 303, 501, 12, 4, 301, 386, 3, 499, 199, 500, 5,
+               302, 211, 213, 421, 422, 358, 300, 228, 13, 420, 2]),
+    ("Rock", [140, 147, 192, 176, 175, 305, 306, 508, 1, 507, 142, 148, 7, 502, 4, 308, 18, 503,
+             304, 504, 145, 21, 423, 424, 5, 310, 263, 307, 506, 311, 505, 358, 309, 14, 182, 13,
+             183, 181, 2]),
+    ("Funk", [62, 447, 74, 77, 65, 70, 448, 69, 321, 75, 67, 73, 322, 71, 320, 61, 446, 405,
+             68, 76]),
+    ("R&B", [540, 541, 25, 123, 406, 409, 122, 542, 113, 100, 120, 102, 407, 37, 451, 22, 450, 437,
+            127, 323, 337, 452, 449, 124, 408, 133, 121, 453, 410, 126, 411, 454, 455]),
+    ("Disco", [330, 461, 333, 460, 331, 462, 61, 121, 456, 326, 329, 327, 457, 328, 458, 459, 332]),
+    ("Hip-Hop", [22, 337, 339, 478, 121, 394, 334, 474, 476, 470, 472, 336, 475, 335, 338, 477, 471, 473]),
+    ("Electronic", [430, 427, 4, 361, 5, 362, 212, 358, 529, 359, 426, 0, 171, 159, 160, 429, 2, 360,
+                   172, 428, 184]),
+    ("Reggae", [381, 519, 387, 378, 382, 1, 142, 385, 4, 386, 3, 383, 503, 380, 521, 384, 520, 379]),
+    ("Latin", [48, 82, 84, 97, 89, 142, 391, 90, 522, 524, 398, 425, 525, 80, 86, 22, 465, 55,
+              262, 98, 85, 390, 388, 6, 99, 389, 523, 87, 88, 358, 180, 13]),
+    ("Afro", [382, 497, 392, 142, 396, 398, 4, 3, 395, 393, 5, 526, 394, 397, 246, 79, 229, 183,
+             527]),
+    ("Blues", [517, 515, 317, 511, 318, 313, 315, 510, 514, 312, 319, 509, 516, 316, 314, 513, 512]),
+    ("Jazz", [48, 59, 43, 468, 51, 35, 530, 315, 413, 41, 400, 46, 399, 345, 469, 412, 22, 463,
+             402, 465, 467, 34, 28, 404, 24, 55, 403, 52, 314, 44, 344, 466, 401, 464]),
+    ("Lo-Fi", [531, 342, 120, 451, 486, 22, 340, 348, 341, 349, 337, 483, 343, 347, 29, 482, 32, 31,
+              415, 39, 414, 480, 346, 481, 401, 479]),
+    ("Trap & Drill", [351, 352, 265, 492, 380, 354, 491, 350, 487, 494, 358, 353, 489, 490, 356, 488, 335, 0,
+                     417, 493, 357]),
+    ("Club", [438, 371, 437, 365, 439, 436, 369, 121, 363, 432, 434, 366, 435, 433, 368, 440, 364, 367,
+             370]),
+    ("Jungle & D&B", [443, 444, 374, 376, 377, 375, 372, 442, 2, 373]),
+    ("Trance", [5, 212, 532, 358, 442, 300, 170, 13, 183, 2]),
+    ("Dream Pop", [535, 122, 536, 533, 538, 534, 437, 337, 537, 539, 372]),
+]
 
 # ...and the rhythms into these (cprog_rhythm_genres[] in the same file), in the
-# keyboard's order. The first five are at the top of its menu, the rest are
-# inside "Genres". A rhythm can be in more than one folder.
-RHYTHM_MAIN_CATEGORIES = 5
+# keyboard's order. The first twelve (the genres) are at the top of its menu,
+# the rest are inside "More". A rhythm can be in more than one folder.
+RHYTHM_MAIN_CATEGORIES = 19
 RHYTHM_CATEGORIES = [
-    ("Arpeggios", [295, 7, 8, 141, 286, 287, 288, 289, 291, 294, 292, 306, 318, 319, 293, 309, 312, 315,
-                   316, 320, 211, 220, 308, 219, 314, 317, 307, 313, 310, 9, 140, 209, 212, 214, 215, 216,
-                   221, 222, 290, 38, 28, 311, 33, 213, 217, 37, 12, 14, 24, 39, 210, 133]),
-    ("Basslines", [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 161, 107, 93, 162, 170, 106, 113, 176, 166, 96,
-                   87, 104, 114, 180, 84, 103, 89, 95, 97, 179, 163, 164, 165, 168, 169, 171, 83, 85, 86,
-                   90, 92, 99, 100, 111, 116, 175, 88, 105, 109, 82, 94, 112, 174, 77, 91, 78, 80, 102,
-                   110, 177, 115, 167, 101, 172, 173, 79, 98, 108, 81, 178]),
-    ("Chords", [0, 127, 5, 129, 223, 11, 1, 2, 6, 3, 218, 276, 128, 10, 279, 130, 274, 277, 273, 285, 4,
-                131, 224, 272, 280, 275, 284, 271, 278, 281, 282, 283, 132]),
-    ("Chords+Arp", [296, 297, 299, 301, 300, 298, 330, 244, 305, 242, 332, 230, 325, 226, 235, 239, 302,
-                    238, 304, 231, 245, 335, 336, 240, 228, 243, 338, 339, 227, 337, 340, 237, 241, 232,
-                    225, 233, 234, 236, 247, 250, 229]),
-    ("Arp+Chord", [321, 334, 328, 265, 322, 331, 252, 255, 263, 267, 323, 248, 303, 324, 329, 251, 249,
-                   253, 266, 256, 326, 257, 269, 254, 262, 261, 264, 259, 327, 258, 270, 333, 260, 268,
-                   246]),
-    ("Afro", [37, 38, 39, 40, 41, 190, 191, 192, 193]),
-    ("Funk", [198, 26, 27, 29, 30, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126]),
-    ("Jazz", [205, 206, 17, 18, 19, 20, 21, 181, 182, 183, 184, 185, 47, 48, 49, 50, 51, 52, 53, 54, 55,
-              56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66]),
-    ("Latin", [203, 31, 32, 33, 34, 35, 36, 186, 187, 188, 189]),
-    ("Soul", [201, 202, 24, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160]),
-    ("Pop", [207, 208, 13, 15, 16, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142]),
-    ("R&B", [199, 200, 22, 23, 25, 143, 144, 145, 146, 147, 148, 149, 150]),
-    ("Reggae", [204, 42, 43, 44, 45, 46, 194, 195, 196, 197]),
+    ("Basic", [377, 379, 381, 756, 757, 758, 343, 684, 685, 686, 759, 760, 380, 817, 818, 385, 761, 762,
+               0, 1, 11, 127, 129, 223, 224, 272, 277, 279, 281, 284, 67, 68, 69, 70, 161, 162,
+               163, 168, 169, 179, 180]),
+    ("Ballad", [395, 397, 399, 763, 764, 347, 348, 349, 687, 688, 396, 398, 400, 403, 765, 766]),
+    ("Rock", [386, 388, 390, 767, 768, 769, 770, 771, 344, 345, 346, 689, 690, 691, 772, 773, 774, 389,
+              391, 394, 775]),
+    ("Funk", [422, 424, 426, 808, 809, 810, 356, 357, 358, 800, 801, 802, 423, 425, 427, 720, 721, 722,
+              723, 724]),
+    ("R&B", [404, 406, 408, 725, 726, 811, 813, 413, 415, 417, 815, 350, 351, 352, 668, 669, 803, 804,
+             353, 354, 355, 805, 405, 407, 409, 812, 814, 414, 416, 418, 816, 412, 727, 421]),
+    ("Disco", [471, 494, 496, 728, 729, 730, 731, 373, 485, 486, 670, 671, 672, 673, 732, 733, 734, 735,
+               472, 495, 497, 500, 736]),
+    ("Hip-Hop", [476, 478, 480, 510, 512, 745, 746, 374, 375, 376, 491, 677, 747, 748, 481, 511, 484]),
+    ("Electronic", [467, 469, 819, 820, 857, 858, 859, 860, 371, 372, 662, 663, 664, 849, 850, 851, 852, 853,
+                    854, 855, 856, 867, 868, 468, 470, 706, 707, 708, 709, 861, 862, 863, 864, 865, 866, 475,
+                    710, 711, 869, 870, 871]),
+    ("Reggae", [458, 460, 462, 780, 782, 781, 368, 369, 806, 807, 697, 698, 370, 699, 695, 696, 459, 461,
+                463]),
+    ("Latin", [442, 440, 444, 783, 789, 784, 786, 787, 642, 643, 821, 822, 823, 824, 363, 90, 166, 364,
+               700, 554, 555, 362, 701, 113, 443, 445, 785, 825, 788, 644, 645, 441, 790]),
+    ("Afro", [449, 451, 453, 791, 793, 636, 637, 638, 795, 797, 365, 366, 367, 702, 703, 551, 552, 553,
+              704, 705, 450, 452, 454, 792, 794, 639, 640, 641, 796, 798, 457, 799]),
+    ("Blues", [501, 503, 505, 776, 777, 487, 488, 489, 692, 693, 694, 502, 504, 509]),
+    ("Jazz", [431, 433, 737, 738, 739, 740, 741, 742, 743, 744, 646, 647, 648, 651, 652, 655, 656, 659,
+              661, 359, 360, 361, 674, 675, 556, 557, 558, 559, 560, 561, 562, 563, 676, 432, 434, 436,
+              649, 650, 653, 654, 657, 658, 660]),
+    ("Lo-Fi", [565, 566, 567, 568, 749, 750, 574, 575, 576, 518, 519, 520, 521, 523, 524, 569, 570, 571,
+               572, 577, 578, 579, 573, 580]),
+    ("Trap & Drill", [581, 582, 583, 588, 590, 525, 526, 527, 678, 679, 680, 529, 530, 681, 584, 585, 586, 751,
+                      591, 592, 593, 587, 594]),
+    ("Club", [599, 600, 601, 712, 713, 928, 929, 930, 931, 932, 933, 934, 959, 960, 961, 962, 963, 964,
+              606, 607, 903, 904, 905, 906, 610, 611, 612, 516, 616, 617, 533, 534, 535, 665, 913, 914,
+              915, 916, 917, 918, 919, 920, 953, 954, 955, 956, 957, 958, 536, 537, 100, 894, 895, 896,
+              897, 898, 899, 900, 901, 902, 538, 539, 540, 493, 666, 541, 542, 714, 935, 966, 717, 602,
+              604, 936, 937, 965, 608, 609, 907, 908, 909, 910, 613, 614, 615, 517, 618, 619, 605, 715,
+              938, 716, 911, 912]),
+    ("Jungle & D&B", [620, 621, 624, 625, 626, 514, 939, 940, 941, 942, 950, 951, 632, 633, 543, 544, 545, 546,
+                      547, 548, 492, 667, 921, 922, 923, 924, 925, 926, 927, 947, 948, 949, 549, 550, 719, 943,
+                      623, 628, 629, 515, 944, 945, 952, 634, 635, 718, 630, 631, 946]),
+    ("Trance", [830, 831, 832, 882, 826, 827, 828, 872, 873, 874, 875, 876, 886, 887, 833, 834, 835, 883,
+                884, 885, 836, 888, 889]),
+    ("Dream Pop", [837, 842, 843, 890, 829, 840, 841, 877, 878, 879, 880, 881, 838, 844, 845, 846, 847, 891,
+                   892, 839, 848, 893]),
+    ("Arps", [7, 8, 9, 246, 248, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 306, 307, 308,
+              309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320]),
+    ("Chord+Arp", [225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242,
+                   243, 244, 245, 247, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262,
+                   263, 264, 265, 266, 267, 268, 269, 270, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305,
+                   321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338,
+                   339, 340]),
 ]
 
 
@@ -30360,6 +31380,30 @@ class RhythmEnginePage(QbPage):
         self._progressions.loaded.connect(self._on_progression_loaded)
         self._rhythms = Loader(self, self._fetch_rhythm, batch=10)
         self._rhythms.loaded.connect(self._on_rhythm_loaded)
+
+        # the feel of every rhythm part (Settings > Rhythm Feel / Rhythm Swing on the keyboard)
+        feel_row = QHBoxLayout()
+        feel_row.addWidget(QLabel(_t("Feel")))
+        self.feel = Combo()
+        self.feel.addItem(_t("Natural"), 0)
+        self.feel.addItem(_t("Classic"), 1)
+        self.feel.setToolTip(_t("Natural plays the parts with a player's small timing and loudness "
+                                "changes. Classic plays them exactly on the grid."))
+        feel_row.addWidget(self.feel)
+        feel_row.addSpacing(16)
+        feel_row.addWidget(QLabel(_t("Swing")))
+        self.swing = Combo()
+        self.swing.addItem(_t("Auto"), 0)
+        self.swing.addItem(_t("Off"), 1)
+        for step in range(1, 11):
+            self.swing.addItem("{}%".format(step * 10), step + 1)
+        self.swing.setToolTip(_t("How much the off-beat notes are delayed. Auto follows the drum "
+                                 "groove that is playing."))
+        feel_row.addWidget(self.swing)
+        feel_row.addStretch(1)
+        layout.addLayout(feel_row)
+        self.feel.currentIndexChanged.connect(self._on_feel_chosen)
+        self.swing.currentIndexChanged.connect(self._on_feel_chosen)
 
         row = QHBoxLayout()
         row.setSpacing(12)
@@ -30485,6 +31529,13 @@ class RhythmEnginePage(QbPage):
         config = self.call("re_get", slot)
         if config is None:
             return False
+        feel = self.call("rfeel_get")                # None from firmware without it
+        for combo in (self.feel, self.swing):
+            combo.setEnabled(feel is not None)
+        if feel is not None:
+            with self.quiet():
+                self.feel.set_data(feel["feel"], _t("Feel {}"))
+                self.swing.set_data(feel["swing"], _t("Swing {}"))
         self._slots[slot] = config
         # the counts are known before the slot is shown, so the names it shows
         # are read first (see _show); the rest follow in the background
@@ -30499,10 +31550,11 @@ class RhythmEnginePage(QbPage):
     def _fill_progressions(self, count):
         """The progressions in the keyboard's folders; any it has beyond them go in "Other"."""
         placed = set()
-        for name, first, length in PROGRESSION_CATEGORIES:
-            for index in range(first, min(first + length, count)):
-                self.progression.add_item(_t(name), _t("Progression {}").format(index + 1), index)
-                placed.add(index)
+        for name, numbers in PROGRESSION_CATEGORIES:
+            for index in numbers:
+                if index < count:
+                    self.progression.add_item(_t(name), _t("Progression {}").format(index + 1), index)
+                    placed.add(index)
         for index in range(count):
             if index not in placed:
                 self.progression.add_item(_t("Other"), _t("Progression {}").format(index + 1), index)
@@ -30510,7 +31562,7 @@ class RhythmEnginePage(QbPage):
     def _fill_rhythms(self, count):
         placed = set()
         for number, (name, rhythms) in enumerate(RHYTHM_CATEGORIES):
-            category = _t(name) if number < RHYTHM_MAIN_CATEGORIES else (_t("Genres"), _t(name))
+            category = _t(name) if number < RHYTHM_MAIN_CATEGORIES else (_t("More"), _t(name))
             for index in rhythms:
                 if index < count:
                     self.rhythm.add_item(category, _t("Rhythm {}").format(index + 1), index)
@@ -30545,6 +31597,15 @@ class RhythmEnginePage(QbPage):
 
     # ---- the user's edits -------------------------------------------------------
 
+    def _on_feel_chosen(self, *_):
+        if not self.ready() or self.feel.currentData() is None or self.swing.currentData() is None:
+            return
+        result = self.call("rfeel_set", self.feel.currentData(), self.swing.currentData())
+        if result is None:
+            self.refused()
+        else:
+            self.saved()
+
     def _on_slot_selected(self, row):
         if row < 0 or self.is_quiet():
             return
@@ -30573,6 +31634,200 @@ class RhythmEnginePage(QbPage):
             self._slots[slot] = result
             self.saved()
         self._show(slot)
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Sequence Chains: a step sequence can be followed by others, bar after bar,
+and a sequence can be filled with one drum sound of a drum groove."""
+
+from PyQt5.QtWidgets import (QHBoxLayout, QVBoxLayout, QFormLayout, QGroupBox, QListWidget, QLabel,
+                             QPushButton, QSizePolicy)
+
+from editor.qb_pages.common import (QbPage, Combo, CategoryCombo, Spin, Loader, left, hint_label,
+                                    SECTION_STYLE, SEQUENCED_VOICES)
+from editor.qb_pages.drum_machine_page import DrumMachinePage
+from protocol.app_config import USER_SEQS, SEQ_CHAIN_MAX, SEQ_CHAIN_SILENT
+from util import tr
+
+
+def _t(text):
+    return tr("SequenceChainPage", text)
+
+
+class SequenceChainPage(QbPage):
+
+    TITLE = "Sequence Chains"
+    DESCRIPTION = ("A step sequence can play up to 8 bars: itself, then other sequences of yours, one "
+                   "bar each, and round again. Pick a sequence on the left and choose the bars on the "
+                   "right. A chain is saved to the keyboard straight away and is kept when it is "
+                   "switched off.")
+
+    def build(self, layout):
+        self._chains = {}
+        self._patterns = Loader(self, self._fetch_pattern, batch=10)
+        self._patterns.loaded.connect(self._on_pattern_loaded)
+
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.seq_list = QListWidget()
+        self.seq_list.setFixedWidth(170)
+        self.seq_list.setMinimumHeight(360)
+        for seq in range(USER_SEQS):
+            self.seq_list.addItem(_t("Sequence {}").format(seq + 1))
+        self.seq_list.currentRowChanged.connect(self._on_seq_selected)
+        row.addWidget(self.seq_list)
+
+        right = QVBoxLayout()
+        self.seq_title = QLabel("")
+        self.seq_title.setStyleSheet(SECTION_STYLE)
+        right.addWidget(self.seq_title)
+
+        box = QGroupBox(_t("Chain"))
+        form = QFormLayout(box)
+        self.bars = Spin(1, SEQ_CHAIN_MAX)
+        self.bars.setToolTip(_t("1 = no chain: the sequence just repeats."))
+        form.addRow(_t("Bars"), left(self.bars))
+        self.first_bar = QLabel("")
+        form.addRow(_t("Bar 1"), self.first_bar)
+        self.bar_combos = []
+        for bar in range(1, SEQ_CHAIN_MAX):
+            combo = Combo()
+            combo.addItem(_t("Silent bar"), SEQ_CHAIN_SILENT)
+            for seq in range(USER_SEQS):
+                combo.addItem(_t("Sequence {}").format(seq + 1), seq)
+            combo.currentIndexChanged.connect(self._on_chain_edited)
+            form.addRow(_t("Bar {}").format(bar + 1), combo)
+            self.bar_combos.append(combo)
+        box.setMaximumWidth(520)
+        right.addWidget(box)
+
+        drum_box = QGroupBox(_t("Fill this sequence from a drum groove"))
+        drum_form = QFormLayout(drum_box)
+        self.voice = Combo()
+        for index, name in enumerate(SEQUENCED_VOICES):
+            self.voice.addItem(_t(name), index)
+        self.groove = CategoryCombo()
+        self.fill_button = QPushButton(_t("Write to this sequence"))
+        self.fill_button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.fill_button.clicked.connect(self._on_fill)
+        drum_form.addRow(_t("Drum sound"), self.voice)
+        drum_form.addRow(_t("Groove"), self.groove)
+        drum_form.addRow("", self.fill_button)
+        drum_box.setMaximumWidth(520)
+        right.addWidget(drum_box)
+        right.addWidget(hint_label(_t(
+            "Takes one sound of a drum groove (its kick, its hi-hat...) and writes it as this step "
+            "sequence, on the keyboard's drum channel. It replaces what the sequence holds. Use it to "
+            "build a beat from the parts of different grooves: a kick from one, hats from another.")))
+        self.names_note = hint_label("")
+        right.addWidget(self.names_note)
+        right.addStretch(1)
+        row.addLayout(right, 1)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        self.bars.valueChanged.connect(self._on_chain_edited)
+        with self.quiet():
+            self.seq_list.setCurrentRow(0)
+        self.seq_title.setText(_t("Sequence {}").format(1))
+
+    # ---- drum groove names, read in the background --------------------------------
+
+    def _fetch_pattern(self, index):
+        name = self.call("dm_pattern_name", index)
+        if name is None:
+            return None
+        return name or _t("Pattern {}").format(index + 1)
+
+    def _on_pattern_loaded(self, index):
+        self.groove.set_label(index, self._patterns.values[index])
+        missing = self._patterns.count - len(self._patterns.values)
+        self.names_note.setText(_t("Reading groove names from the keyboard...") if missing > 0 else "")
+
+    # ---- data -------------------------------------------------------------------
+
+    def forget(self):
+        self._chains = {}
+        self._patterns.reset()
+        self.groove.clear()
+        self.names_note.setText("")
+
+    def load(self):
+        seq = self._seq()
+        chain = self.call("seq_chain_get", seq)
+        if chain is None:
+            return False
+        self._chains = {seq: chain}
+        count = self.call("dm_pattern_count")
+        if count is None:
+            return False
+        if self.groove.item_count() == 0 or self._patterns.count != count:
+            self._patterns.reset()
+            self.groove.clear()
+            for folder, index in DrumMachinePage._folders(count):
+                self.groove.add_item(folder, _t("Pattern {}").format(index + 1), index)
+            with self.quiet():
+                self.groove.set_data(0, _t("Pattern {}"))
+        self._patterns.count = count
+        self._patterns.get(self.groove.current_data() or 0)
+        self._show(seq)
+        self._patterns.start(count)
+        return True
+
+    def _seq(self):
+        return max(0, self.seq_list.currentRow())
+
+    def _show(self, seq):
+        self.seq_title.setText(_t("Sequence {}").format(seq + 1))
+        self.first_bar.setText(_t("Sequence {} (this one)").format(seq + 1))
+        chain = self._chains.get(seq)
+        if chain is None:
+            return
+        with self.quiet():
+            self.bars.setValue(chain["bars"])
+            for index, combo in enumerate(self.bar_combos):
+                combo.set_data(chain["next"][index], _t("Sequence {}"))
+                combo.setEnabled(index + 1 < chain["bars"])
+
+    # ---- the user's edits -------------------------------------------------------
+
+    def _on_seq_selected(self, row):
+        if row < 0 or self.is_quiet():
+            return
+        if row not in self._chains and self.app_config is not None:
+            chain = self.call("seq_chain_get", row)
+            if chain is None:
+                self.set_status(_t("The keyboard did not answer. Check the connection, then press "
+                                   "Read from keyboard."), problem=True)
+            else:
+                self._chains[row] = chain
+        self._show(row)
+
+    def _on_chain_edited(self, *_):
+        seq = self._seq()
+        if not self.ready() or seq not in self._chains:
+            return
+        following = [combo.currentData() if combo.currentData() is not None else SEQ_CHAIN_SILENT
+                     for combo in self.bar_combos]
+        result = self.call("seq_chain_set", seq, self.bars.value(), following)
+        if result is None:
+            self.refused()
+        else:
+            self._chains[seq] = result
+            self.saved()
+        self._show(seq)
+
+    def _on_fill(self):
+        seq = self._seq()
+        if not self.ready():
+            return
+        pattern, voice = self.groove.current_data(), self.voice.currentData()
+        if pattern is None or voice is None:
+            return
+        if self.call("seq_from_drum", seq, pattern, voice) is None:
+            self.set_status(_t("Not written: that groove does not use this drum sound, or the "
+                               "keyboard's sequence memory is full."), problem=True)
+        else:
+            self.set_status(_t("Written to sequence {}. Open the Step Sequencer tab and read it from "
+                               "the keyboard to see it.").format(seq + 1))
 # SPDX-License-Identifier: GPL-2.0-or-later
 """SmartChord: how chords move from one to the next (voice leading), and the
 twenty chord shapes of your own."""
@@ -31529,7 +32784,8 @@ QB_UNSET = 0xFF
 CATEGORIES = {
     0: ("Arpeggiator (old)", 4), 1: ("Step Sequencer (old)", 8), 2: ("Delay (old)", 4),
     3: ("Custom SmartChord", 20), 4: ("Dynamic chord", 8), 5: ("AutoFader", 40),
-    6: ("Drum Machine", 20), 7: ("Chord progression", 8), 8: ("Bass line", 6), 9: ("Lead line", 6),
+    6: ("Drum Machine", 20), 7: ("Chord progression (old)", 8), 8: ("Bass line (old)", 6),
+    9: ("Lead line (old)", 6),
     10: ("Ear Trainer", 10), 11: ("Interval", 11), 12: ("3-note chord", 12), 13: ("4-note chord", 16),
     14: ("5-note chord", 16), 15: ("6-note chord", 12), 16: ("Extended chord", 22), 17: ("Scale", 16),
     18: ("DrumLIVE", 48), 19: ("Loop", 8), 20: ("Loop modifier", 10), 21: ("CC message", 1),
@@ -31537,9 +32793,10 @@ CATEGORIES = {
     25: ("Factory arpeggio", 119), 26: ("User arpeggio", 40), 27: ("User sequence", 40),
     28: ("Basics", 35), 29: ("ThruLoop", 8), 30: ("Macro", 255), 31: ("Toggle", 100),
     32: ("Multi Channel", 16), 33: ("KeySplit", 10), 34: ("SmartChord Set", 20),
+    35: ("Backing Track", 10),
 }
 # What the "Change" dialog offers, in the order of the keyboard's own menu.
-OFFERED = [25, 26, 27, 23, 24, 34, 12, 13, 14, 15, 16, 11, 17, 3, 4, 5, 6, 22, 10, 18, 19, 20, 29,
+OFFERED = [25, 26, 27, 23, 24, 34, 12, 13, 14, 15, 16, 11, 17, 3, 4, 5, 6, 35, 22, 10, 18, 19, 20, 29,
            32, 33, 21, 30, 31, 28]
 
 # The names the keyboard's own menus use (firmware: basics group / leaf names in
@@ -31548,7 +32805,7 @@ OFFERED = [25, 26, 27, 23, 24, 34, 12, 13, 14, 15, 16, 11, 17, 3, 4, 5, 6, 22, 1
 BASICS = [
     ("Channel", "Touch Dial", True), ("Channel", "Up", True), ("Channel", "Down", True),
     ("Transpose", "Touch Dial", True), ("Transpose", "Up", True), ("Transpose", "Down", True),
-    ("Articulation", "Touch Dial", True), ("Articulation", "Up", True), ("Articulation", "Down", True),
+    ("Dynamics", "Touch Dial", True), ("Dynamics", "Up", True), ("Dynamics", "Down", True),
     ("SmartChord", "Touch Dial", True),
     ("Note Doubler", "Cycle (old)", False), ("KeySplit", "On/Off (old)", False),
     ("TripleSplit", "On/Off (old)", False),
@@ -31684,7 +32941,7 @@ CATEGORY_EDITOR = {0: "Arpeggiator", 25: "Arpeggiator", 26: "Arpeggiator",
                    1: "Step Sequencer", 27: "Step Sequencer",
                    2: "Delay", 24: "Delay", 32: "Multi Channel", 33: "KeySplit",
                    18: "DrumLIVE", 22: "Rhythm Engine", 6: "Drum Machine", 5: "AutoFader",
-                   3: "SmartChord", 34: "SmartChord Sets"}
+                   3: "SmartChord", 34: "SmartChord Sets", 35: "Backing Track"}
 
 _keycode_names = None
 
@@ -32121,6 +33378,14 @@ class QuickBuildOverview(QWidget):
                 reply = config.fd_get(slot)
                 if reply is not None:
                     detail = tr("QuickBuild", "CC {}").format(reply["cc"]) if reply["flags"] & 1 else tr("QuickBuild", "empty")
+            elif category == 35:
+                reply = config.bt_slot_get(slot)
+                if reply is not None and reply["preset"] == 0xFFFE:
+                    detail = tr("QuickBuild", "Random")
+                elif reply is not None and reply["preset"] == 0xFFFF:
+                    detail = tr("QuickBuild", "empty")
+                elif reply is not None:
+                    detail = config.bt_preset_name(reply["preset"])
             elif category == 3:
                 reply = config.sc_get(slot)
                 if reply is not None:
@@ -33526,6 +34791,60 @@ class HierarchicalDropdown(QPushButton):
     def blockSignals(self, block):
         """Override to maintain compatibility"""
         super().blockSignals(block)
+
+
+class SoloEffectDropdown(HierarchicalDropdown):
+    """The effect list without its Solo entries, and a Single Animation tickbox
+    that stands for them: an effect and its Solo version are two numbers on the
+    keyboard, here they are one entry and the tickbox picks between them.
+    currentIndex() and valueChanged give the keyboard's number."""
+
+    def __init__(self, hierarchy_dict, parent=None):
+        names = {item["name"]: item["index"] for items in hierarchy_dict.values() for item in items}
+        self.solo_of = {}                                   # the effect's number -> its Solo version's
+        base = {}
+        for category, items in hierarchy_dict.items():
+            kept = []
+            for item in items:
+                name = item["name"]
+                if name.endswith(" Solo") and name[:-5] in names:
+                    self.solo_of[names[name[:-5]]] = item["index"]
+                else:
+                    kept.append(item)
+            if kept:
+                base[category] = kept
+        self.base_of = {solo: plain for plain, solo in self.solo_of.items()}
+        super().__init__(base, parent)
+        self.single_box = QCheckBox(tr("RGBConfigurator", "Single Animation"))
+        self.single_box.setToolTip("Uses the Solo version of the effect, where it has one.")
+        self.single_box.stateChanged.connect(self._single_changed)
+
+    def _effective(self, index):
+        if self.single_box.isChecked():
+            return self.solo_of.get(index, index)
+        return index
+
+    def _single_changed(self, _state):
+        index = self._effective(self.current_index)
+        if index in self.solo_of.values() or self.current_index in self.solo_of:
+            self.valueChanged.emit(index)
+
+    def select_item(self, index, name):
+        self.current_index = index
+        self.current_text = name
+        self.setText(name)
+        self.valueChanged.emit(self._effective(index))
+
+    def setCurrentIndex(self, index):
+        """Takes the keyboard's number: a Solo version shows as its effect with the box ticked."""
+        solo = index in self.base_of
+        super().setCurrentIndex(self.base_of.get(index, index))
+        self.single_box.blockSignals(True)
+        self.single_box.setChecked(solo)
+        self.single_box.blockSignals(False)
+
+    def currentIndex(self):
+        return self._effective(self.current_index)
 
 
 class BasicHandler(QObject):
@@ -35255,10 +36574,11 @@ class CustomLightsHandler(BasicHandler):
         # Live Effect
         live_effect_label = QLabel(tr("RGBConfigurator", "Effect:"))
         layout.addWidget(live_effect_label, row, 0)
-        live_effect = HierarchicalDropdown(LIVE_EFFECTS_HIERARCHY)
+        live_effect = SoloEffectDropdown(LIVE_EFFECTS_HIERARCHY)
         live_effect.setStyleSheet("QComboBox { border-radius: 5px; }")
         live_effect.valueChanged.connect(lambda idx, s=slot: self.on_live_effect_changed(s, idx))
-        layout.addWidget(live_effect, row, 1, 1, 3)
+        layout.addWidget(live_effect, row, 1, 1, 2)
+        layout.addWidget(live_effect.single_box, row, 3)
         row += 1
 
         # Live Position (below Effect)
@@ -35299,9 +36619,9 @@ class CustomLightsHandler(BasicHandler):
 
         # Macro Animation section header
         macro_header = QHBoxLayout()
-        macro_label = QLabel(tr("RGBConfigurator", "Auto Note Animation:"))
+        macro_label = QLabel(tr("RGBConfigurator", "Auto-Note Animations:"))
         macro_label.setStyleSheet("font-weight: bold;")
-        macro_header.addWidget(self.create_help_label("Animation for auto-played notes (loop/macro playback)."))
+        macro_header.addWidget(self.create_help_label("Animation for auto-played notes (loop playback)."))
         macro_header.addWidget(macro_label)
         macro_header.addStretch()
         layout.addLayout(macro_header, row, 0, 1, 4)
@@ -35310,10 +36630,11 @@ class CustomLightsHandler(BasicHandler):
         # Macro Effect
         macro_effect_label = QLabel(tr("RGBConfigurator", "Effect:"))
         layout.addWidget(macro_effect_label, row, 0)
-        macro_effect = HierarchicalDropdown(LIVE_EFFECTS_HIERARCHY)
+        macro_effect = SoloEffectDropdown(LIVE_EFFECTS_HIERARCHY)
         macro_effect.setStyleSheet("QComboBox { border-radius: 5px; }")
         macro_effect.valueChanged.connect(lambda idx, s=slot: self.on_macro_effect_changed(s, idx))
-        layout.addWidget(macro_effect, row, 1, 1, 3)
+        layout.addWidget(macro_effect, row, 1, 1, 2)
+        layout.addWidget(macro_effect.single_box, row, 3)
         row += 1
 
         # Macro Position (below Effect)
@@ -35345,7 +36666,7 @@ class CustomLightsHandler(BasicHandler):
         row += 1
 
         # Enable Macro Dynamic Brightness checkbox
-        vel_brightness_macro = QCheckBox(tr("RGBConfigurator", "Enable Auto Note Dynamic Brightness"))
+        vel_brightness_macro = QCheckBox(tr("RGBConfigurator", "Enable Auto-Note Dynamic Brightness"))
         vel_brightness_macro.setToolTip("When enabled, auto-note animation brightness scales with\nkeypress velocity. Soft press = dim, hard press = bright.")
         vel_brightness_macro.setChecked(False)
         vel_brightness_macro.stateChanged.connect(lambda state, s=slot: self.on_vel_brightness_macro_changed(s, state))
@@ -49917,7 +51238,7 @@ KEYCODES_MOD_PRESS = []
 for x in range (128):
     KEYCODES_MOD_PRESS.append(K("MI_MOD_PRESS_{}".format(x),
                               "Dyn CC\n{}".format(x),
-                              "Dynamic CC {}: analog key depth -> CC value; all Dynamic CC keys for this CC on the active layer combine into one controller".format(x)))
+                              "Dynamic CC {}: push the key down past a full press to raise the CC (Deep Press); all Dynamic CC keys for this CC on the active layer combine into one controller".format(x)))
 
 
 for x in range(128):
@@ -59628,15 +60949,18 @@ class MainWindow(QMainWindow):
         self.quickbuild.add_editor(self.step_sequencer, "Step Sequencer")
         self.quickbuild.add_editor(self.delay_tab, "Delay")
         from editor.qb_pages import (KeySplitPage, DrumLivePage, RhythmEnginePage, DrumMachinePage,
-                                     AutoFaderPage, SmartChordPage, SmartChordSetsPage)
+                                     AutoFaderPage, SmartChordPage, SmartChordSetsPage,
+                                     BackingTrackPage, SequenceChainPage)
         self.quickbuild.add_page(SmartChordPage(), "SmartChord")
         self.quickbuild.add_page(SmartChordSetsPage(), "SmartChord Sets")
         self.quickbuild.add_page(KeySplitPage(), "KeySplit")
         self.quickbuild.add_page(
             self.MIDIswitchSettingsConfigurator.take_sub_tab("Multi Channel Settings"), "Multi Channel")
         self.quickbuild.add_page(DrumLivePage(), "DrumLIVE")
+        self.quickbuild.add_page(BackingTrackPage(), "Backing Track")
         self.quickbuild.add_page(RhythmEnginePage(), "Rhythm Engine")
         self.quickbuild.add_page(DrumMachinePage(), "Drum Machine")
+        self.quickbuild.add_page(SequenceChainPage(), "Sequence Chains")
         self.quickbuild.add_page(AutoFaderPage(), "AutoFader")
 
         # Microtonal: tunings other than twelve equal notes (firmware 1.1.59)
@@ -61199,6 +62523,41 @@ def smart_layouts(scale):
     filled = min(ROWS * COLS, NOTE_HIGH - lowest)
     found.append({"id": SMART_ORDER, "name": SMART_NAMES[SMART_ORDER], "filled": filled, "layout": order})
     return found
+
+
+# ---- the 31 equal showcase layout -------------------------------------------------------
+# A fixed layout for showing 31 equal off (made for the microtonal video of
+# December 2026): the top four rows only, the bottom row left as it is. One key
+# to the right is a whole tone (5 steps), one row up a fourth (13 steps), so a
+# major scale lies as on a Wicki-Hayden keyboard and a harmonic seventh chord is
+# one shape (a key, 2 right, 1 up and 1 right, 5 right) that slides anywhere.
+# The root key is on the fourth row, seventh key: from there the neutral third
+# (3 rows up, 6 left) and the quarter tone (2 up, 5 left) are both in reach.
+
+SHOWCASE_ROWS, SHOWCASE_ROW_STEP, SHOWCASE_COL_STEP, SHOWCASE_ROOT_COL = 4, 13, 5, 6
+SHOWCASE_NAME = "Showcase (top 4 rows)"
+SHOWCASE_GUIDE = ("Top four rows only; the bottom row is left as it is. One key to the right is a whole tone, one "
+                  "row up a fourth. The root key is the seventh key of the fourth row.\n"
+                  "Harmonic seventh chord: a key, the key 2 right, the key 1 row up and 1 right, the key 5 right. "
+                  "The same shape one row up is the chord a fourth higher; one row up and one right, a fifth higher.\n"
+                  "From the root: major third 2 right; minor third 1 up and 1 left; neutral third 3 up and 6 left; "
+                  "supermajor third 2 up and 3 left; harmonic seventh 5 right; quarter tone 2 up and 5 left.")
+
+
+def has_showcase(scale):
+    return bool(usable(scale) and scale["type"] == MT_TYPE_EQUAL and scale["steps"] == 31 and scale["period"] == 12000)
+
+
+def showcase_cells(root=60):
+    """The showcase layout's note number for every key (5 rows of 14, top row first; None = no note)."""
+    grid = [[None] * COLS for _ in range(ROWS)]
+    for row in range(SHOWCASE_ROWS):
+        for col in range(COLS):
+            steps = (SHOWCASE_ROWS - 1 - row) * SHOWCASE_ROW_STEP + (col - SHOWCASE_ROOT_COL) * SHOWCASE_COL_STEP
+            index = root + steps - FIRST_MIDI_NOTE
+            if NOTE_LOW <= index < NOTE_HIGH:
+                grid[row][col] = index
+    return grid
 
 
 # ---- a tuning made by placing notes on the keys ---------------------------------------
@@ -62783,6 +64142,14 @@ SUB_DM_SWING_GET, SUB_DM_SWING_SET = 0x46, 0x47
 SUB_DM_SLOT_SWING_GET, SUB_DM_SLOT_SWING_SET = 0x48, 0x49
 DM_SWING_MAX = 11           # 0 = Auto, 1 = Off, 2..11 = 10%..100%
 SUB_FD_GET, SUB_FD_SET = 0x50, 0x51
+SUB_BT_INFO, SUB_BT_PRESET_NAME, SUB_BT_GENRE = 0x52, 0x53, 0x54
+SUB_BT_SLOT_GET, SUB_BT_SLOT_SET, SUB_BT_SLOT_PRESET = 0x55, 0x56, 0x57
+SUB_SEQ_CHAIN_GET, SUB_SEQ_CHAIN_SET, SUB_SEQ_FROM_DRUM = 0x58, 0x59, 0x5A
+SUB_RFEEL_GET, SUB_RFEEL_SET = 0x5B, 0x5C
+SUB_SG_INFO, SUB_SG_READ, SUB_SG_BEGIN, SUB_SG_CHUNK, SUB_SG_COMMIT = 0x63, 0x64, 0x65, 0x66, 0x67
+SG_ROW_STEP = 255                  # the step of a Classic View row marker
+SG_F_MUTE, SG_F_NOTES, SG_F_DYNVEL = 1, 2, 4
+SG_MAX_ROWS = 12
 SUB_VL_GET, SUB_VL_SET, SUB_VL_RESET = 0x60, 0x61, 0x62
 SUB_SC_GET, SUB_SC_SET = 0x70, 0x71
 SUB_CSET_GET, SUB_CSET_SET = 0x72, 0x73
@@ -62805,6 +64172,14 @@ DM_NO_PATTERN = 0xFFFF
 FD_SLOTS = 40
 SC_SLOTS = 20
 CSET_COUNT = 8                     # custom SmartChord Sets
+BT_SLOTS = 10                      # Backing Track preset buttons
+BT_UNSET, BT_RANDOM = 0xFFFF, 0xFFFE
+BT_NO_RHYTHM = 0xFFFF
+BT_PARTS = ("Bass", "Chords", "Pad", "Lead")
+BT_CHAIN_MAX = 8
+USER_SEQS = 40
+SEQ_CHAIN_MAX = 8                  # bars in a step sequence chain
+SEQ_CHAIN_SILENT = 0xFF
 
 
 def _text(raw):
@@ -63163,7 +64538,14 @@ class AppConfig:
                 "table_max": reply[7], "equal_max": reply[8], "voices": reply[9],
                 # how many note numbers the note keys reach in this mode: 128 once the KeySplit and
                 # TripleSplit keys play the notes above and below the main ones (firmware 1.1.63)
-                "note_keys": reply[10] if len(reply) > 10 and reply[10] else 72}
+                "note_keys": reply[10] if len(reply) > 10 and reply[10] else 72,
+                # the MIDI channels the notes are spread over (firmware 1.1.72): how many, the first
+                # of them (1-16; they run on from it), and how few / many there can be. 0 = the
+                # firmware has no choice (channels 2-16).
+                "channels": reply[11] if len(reply) > 14 and reply[13] else 0,
+                "first_channel": reply[12] if len(reply) > 14 and reply[13] else 0,
+                "channels_min": reply[13] if len(reply) > 14 else 0,
+                "channels_max": reply[14] if len(reply) > 14 else 0}
 
     def mt_get(self):
         """Microtonal mode: {"enabled", "tuning" (the built-in tunings first, then
@@ -63175,9 +64557,13 @@ class AppConfig:
         return self._mt(self.request(SUB_MT_GET))
 
     def mt_set(self, settings):
-        """Set it (saved on the keyboard at once); returns it as mt_get."""
-        return self._mt(self.request(SUB_MT_SET, [1 if settings["enabled"] else 0, settings["tuning"],
-                                                  settings["root"], settings["bend"], settings["pressure"]]))
+        """Set it (saved on the keyboard at once); returns it as mt_get. "channels"
+        and "first_channel" are sent when given (0 or missing: left as they are)."""
+        data = [1 if settings["enabled"] else 0, settings["tuning"], settings["root"], settings["bend"],
+                settings["pressure"]]
+        if settings.get("channels") and settings.get("first_channel"):
+            data += [settings["channels"], settings["first_channel"]]
+        return self._mt(self.request(SUB_MT_SET, data))
 
     def mt_slot_get(self, slot):
         """One user tuning: {"type" (0 empty, 1 equal steps, 2 a list of steps),
@@ -63254,6 +64640,177 @@ class AppConfig:
         for chord, inversion in (list(entries) + [(0, 0)] * 12)[:12]:
             data += bytes([chord & 0xFF, inversion & 0xFF])
         return self._cset(self.request(SUB_CSET_SET, bytes(data)))
+
+    # ---- Backing Track preset buttons -------------------------------------------
+
+    _BT_FORMAT = "<HBBHBB8H" + "HBB" * 4          # 40 bytes, as the keyboard stores a button
+
+    def bt_info(self):
+        """{"presets", "genres", "slots"} or None (older firmware)."""
+        reply = self.request(SUB_BT_INFO)
+        if reply is None or reply[4] != struct.calcsize(self._BT_FORMAT):
+            return None
+        return {"presets": reply[0] | (reply[1] << 8), "genres": reply[2], "slots": reply[3]}
+
+    def bt_preset_name(self, index):
+        reply = self.request(SUB_BT_PRESET_NAME, struct.pack("<H", index))
+        return None if reply is None else _text(reply[2:26])
+
+    def bt_genre(self, genre):
+        """{"name", "first", "count"}: the presets of a genre are first..first+count-1."""
+        reply = self.request(SUB_BT_GENRE, [genre])
+        if reply is None:
+            return None
+        first, count = struct.unpack_from("<HH", reply, 1)
+        return {"name": _text(reply[5:26]), "first": first, "count": count}
+
+    @classmethod
+    def _bt_unpack(cls, raw):
+        v = struct.unpack(cls._BT_FORMAT, bytes(raw))
+        parts = []
+        for i in range(4):
+            rhythm, oct_on, channel = v[14 + i * 3: 17 + i * 3]
+            parts.append({"rhythm": rhythm, "on": bool(oct_on & 0x80), "octave": (oct_on & 0x0F) - 3,
+                          "channel": channel})
+        return {"preset": v[0], "key": v[1], "bpm": v[2], "progression": v[3],
+                "drum_channel": v[4] & 0x0F, "drums_on": bool(v[4] & 0x10), "drum_bars": v[5],
+                "drum_patterns": list(v[6:14]), "parts": parts}
+
+    @classmethod
+    def _bt_pack(cls, button):
+        values = [button["preset"], button["key"], button["bpm"], button["progression"],
+                  (button["drum_channel"] & 0x0F) | (0x10 if button["drums_on"] else 0), button["drum_bars"]]
+        values += list(button["drum_patterns"])
+        for part in button["parts"]:
+            values += [part["rhythm"], ((part["octave"] + 3) & 0x0F) | (0x80 if part["on"] else 0),
+                       part["channel"] & 0x0F]
+        return struct.pack(cls._BT_FORMAT, *values)
+
+    def bt_slot_get(self, slot):
+        """A button's setup: {"preset" (BT_UNSET = empty, BT_RANDOM = a different
+        one on every load), "key", "bpm", "progression", "drum_channel",
+        "drums_on", "drum_bars", "drum_patterns"[8], "parts"[4] of {"rhythm",
+        "on", "octave", "channel"}}. For an empty or Random button only
+        "preset" and "key" mean anything (Random: also the channels)."""
+        a = self.request(SUB_BT_SLOT_GET, [slot, 0])
+        b = self.request(SUB_BT_SLOT_GET, [slot, 1])
+        if a is None or b is None:
+            return None
+        raw = bytes(a[2:22]) + bytes(b[2:22])
+        if raw[0:2] in (b"\xff\xff", b"\xfe\xff"):
+            preset = raw[0] | (raw[1] << 8)
+            parts = [{"rhythm": BT_NO_RHYTHM, "on": True, "octave": 0,
+                      "channel": raw[27 + i * 4] if raw[27 + i * 4] <= 15 else i + 1} for i in range(4)]
+            return {"preset": preset, "key": raw[2] % 12 if preset == BT_RANDOM else 0, "bpm": 120,
+                    "progression": 0, "drum_channel": 0 if raw[6] == 0xFF else raw[6] & 0x0F,
+                    "drums_on": True, "drum_bars": 2, "drum_patterns": [0] * 8, "parts": parts}
+        return self._bt_unpack(raw)
+
+    def bt_slot_set(self, slot, button):
+        """Save a button's setup (not its preset: bt_slot_preset). The keyboard
+        refuses while one of its own menus is open. Returns it as bt_slot_get."""
+        if button["preset"] == BT_RANDOM:
+            raw = bytearray(b"\xff" * 40)
+            raw[0:2] = b"\xfe\xff"
+            raw[2] = button["key"] % 12
+            raw[6] = button["drum_channel"] & 0x0F
+            for i, part in enumerate(button["parts"]):
+                raw[27 + i * 4] = part["channel"] & 0x0F
+            raw = bytes(raw)
+        else:
+            raw = self._bt_pack(button)
+        for part in (1, 0):
+            if self.request(SUB_BT_SLOT_SET, bytes([slot, part]) + raw[part * 20: part * 20 + 20]) is None:
+                return None
+        return self.bt_slot_get(slot)
+
+    def bt_slot_preset(self, slot, preset):
+        """Give a button a preset (with the preset's own settings), BT_RANDOM,
+        or BT_UNSET to empty it. Returns the button as bt_slot_get."""
+        if self.request(SUB_BT_SLOT_PRESET, bytes([slot]) + struct.pack("<H", preset)) is None:
+            return None
+        return self.bt_slot_get(slot)
+
+    # ---- Step sequencer: chains, a drum voice as a sequence ---------------------
+
+    @staticmethod
+    def _chain(reply):
+        if reply is None:
+            return None
+        return {"sequence": reply[0], "bars": reply[1], "next": list(reply[2:9])}
+
+    def seq_chain_get(self, sequence):
+        """{"bars" (1 = no chain), "next": the 7 sequences played after this one
+        (0-39, SEQ_CHAIN_SILENT = a silent bar)} or None."""
+        return self._chain(self.request(SUB_SEQ_CHAIN_GET, [sequence]))
+
+    def seq_chain_set(self, sequence, bars, following):
+        data = [sequence, bars] + (list(following) + [SEQ_CHAIN_SILENT] * 7)[:7]
+        return self._chain(self.request(SUB_SEQ_CHAIN_SET, bytes(data)))
+
+    def seq_from_drum(self, sequence, pattern, voice):
+        """Write one drum sound of a drum pattern into a user sequence, on the
+        drum channel. True when done; None when refused (the groove has no such
+        sound, or the sequence memory is full)."""
+        reply = self.request(SUB_SEQ_FROM_DRUM, bytes([sequence]) + struct.pack("<H", pattern) + bytes([voice]))
+        return None if reply is None else True
+
+    # ---- Step sequence of any size (Classic View rows, over 255 entries) ---------
+
+    def sg_info(self, sequence):
+        """{"count" (entries, 0 = empty), "steps", "gate", "timing_mode",
+        "note_value", "open" (it is open in the Classic View on the keyboard, so
+        its saved copy may be behind), "max_entries", "room" (entries the
+        keyboard can still save)} or None (older firmware)."""
+        reply = self.request(SUB_SG_INFO, [sequence])
+        if reply is None:
+            return None
+        return {"count": reply[1] | (reply[2] << 8), "steps": reply[3], "gate": reply[4],
+                "timing_mode": reply[5], "note_value": reply[6], "open": bool(reply[7]),
+                "max_entries": reply[8] | (reply[9] << 8), "room": reply[10] | (reply[11] << 8)}
+
+    def sg_read(self, sequence, count):
+        """The first `count` entries of a saved sequence, 3 bytes each, or None."""
+        out = bytearray()
+        while len(out) < count * 3:
+            index = len(out) // 3
+            reply = self.request(SUB_SG_READ, bytes([sequence]) + struct.pack("<H", index)
+                                 + bytes([min(8, count - index)]))
+            if reply is None or not 1 <= reply[0] <= 8:
+                return None
+            out += bytes(reply[1:1 + reply[0] * 3])
+        return bytes(out[:count * 3])
+
+    def sg_write(self, sequence, entries, steps, gate, timing_mode, note_value):
+        """Store a sequence (entries: 3 bytes each, row markers first). Returns
+        "ok", "open" (close the grid on the keyboard first), "full" (no room), or
+        None (refused or no answer; nothing was changed)."""
+        count = len(entries) // 3
+        reply = self.request(SUB_SG_BEGIN, bytes([sequence]) + struct.pack("<H", count)
+                             + bytes([steps, gate, timing_mode, note_value]))
+        if reply is None:
+            return None
+        if reply[1] == 2:
+            return "open"
+        if reply[1] != 0:
+            return "full"
+        for index in range(0, count, 7):
+            n = min(7, count - index)
+            if self.request(SUB_SG_CHUNK, struct.pack("<H", index) + bytes([n])
+                            + bytes(entries[index * 3:(index + n) * 3]), retries=1) is None:
+                return None
+        return "ok" if self.request(SUB_SG_COMMIT, [sequence]) is not None else None
+
+    # ---- Rhythm engine feel -------------------------------------------------------
+
+    def rfeel_get(self):
+        """{"feel" (0 Natural, 1 Classic), "swing" (0 Auto, 1 Off, 2-11 = 10-100%)} or None."""
+        reply = self.request(SUB_RFEEL_GET)
+        return None if reply is None else {"feel": reply[0], "swing": reply[1]}
+
+    def rfeel_set(self, feel, swing):
+        reply = self.request(SUB_RFEEL_SET, [feel, swing])
+        return None if reply is None else {"feel": reply[0], "swing": reply[1]}
 # SPDX-License-Identifier: GPL-2.0-or-later
 import struct
 
@@ -71026,11 +72583,14 @@ _RHYTHMS = ["Whole Notes", "Half Notes", "Quarter Notes", "Eighths", "Syncopated
             "Bossa", "Four on the Floor"]
 _PATTERNS = ["Rock 1", "Rock 2", "Pop 1", "Funk 1", "House 1", "Hip Hop 1", "Trap 1", "Latin 1"]
 _USER_PATTERN_FIRST, _USER_PATTERN_COUNT = 0x8000, 40      # user sequences as drum patterns
+_BT_GENRES = [("Basic", 0, 3), ("Hip-Hop", 3, 3), ("House", 6, 2)]
+_BT_PRESETS = ["Basic 1", "Basic 2", "Basic 3", "Boom Bap 1", "Boom Bap 2", "Trap 1", "Deep House",
+               "Acid House"]
 _BASICS = 35
 _SLOT_COUNTS = {0: 4, 1: 8, 2: 4, 3: 20, 4: 8, 5: 40, 6: 20, 7: 8, 8: 6, 9: 6, 10: 10, 11: 11, 12: 12,
                 13: 16, 14: 16, 15: 12, 16: 22, 17: 16, 18: 48, 19: 8, 20: 10, 21: 1, 22: 20, 23: 48,
                 24: 50, 25: 119, 26: 40, 27: 40, 28: _BASICS, 29: 8, 30: 255, 31: 100, 32: 16, 33: 10,
-                34: 20}
+                34: 20, 35: 10}
 _SC_BASE = {11: 0xC38B, 12: 0xC396, 13: 0xC3A2, 14: 0xC3B2, 15: 0xC3C2, 16: 0xC3CE, 17: 0xC3FA}
 
 
@@ -71065,6 +72625,11 @@ class VirtualAppConfig:
         self.mt_slots = [[0, 0, 0, [0] * 24] for _ in range(4)]     # type, steps, period, table
         self.sc = [bytearray(7) for _ in range(ac.SC_SLOTS)]
         self.cset = [[0, bytearray(24)] for _ in range(ac.CSET_COUNT)]
+        self.bt = [bytearray(b"\xff" * 40) for _ in range(ac.BT_SLOTS)]
+        self.seq_chain = [[1] + [ac.SEQ_CHAIN_SILENT] * 7 for _ in range(ac.USER_SEQS)]
+        self.rfeel = [0, 0]
+        self.seq_store = None           # the demo keyboard's user sequences (preset id -> preset)
+        self._sg = None                 # a sequence being received
 
     # ---- helpers ---------------------------------------------------------------
 
@@ -71394,6 +72959,149 @@ class VirtualAppConfig:
                 self.cset[index] = [used, bytearray(entries) if used else bytearray(24)]
             r[6], r[7] = index, self.cset[index][0]
             r[8:32] = self.cset[index][1]
+            return True
+
+        if sub == ac.SUB_BT_INFO:
+            struct.pack_into("<HBBB", r, 6, len(_BT_PRESETS), len(_BT_GENRES), ac.BT_SLOTS, 40)
+            return True
+        if sub == ac.SUB_BT_PRESET_NAME:
+            index = a[0] | (a[1] << 8)
+            if index >= len(_BT_PRESETS):
+                return False
+            r[6:8] = a[0:2]
+            self._name(r, 8, 24, _BT_PRESETS[index])
+            return True
+        if sub == ac.SUB_BT_GENRE:
+            if a[0] >= len(_BT_GENRES):
+                return False
+            name, first, count = _BT_GENRES[a[0]]
+            r[6] = a[0]
+            struct.pack_into("<HH", r, 7, first, count)
+            self._name(r, 11, 21, name)
+            return True
+        if sub in (ac.SUB_BT_SLOT_GET, ac.SUB_BT_SLOT_SET, ac.SUB_BT_SLOT_PRESET):
+            slot = a[0]
+            if slot >= ac.BT_SLOTS:
+                return False
+            if sub == ac.SUB_BT_SLOT_PRESET:
+                preset = a[1] | (a[2] << 8)
+                if preset not in (ac.BT_UNSET, ac.BT_RANDOM) and preset >= len(_BT_PRESETS):
+                    return False
+                old = self.bt[slot]
+                key = old[2] % 12 if old[0:2] != b"\xff\xff" else 0
+                if preset == ac.BT_UNSET:
+                    self.bt[slot] = bytearray(b"\xff" * 40)
+                elif preset == ac.BT_RANDOM:
+                    self.bt[slot] = bytearray(b"\xff" * 40)
+                    self.bt[slot][0:3] = bytes([0xFE, 0xFF, key])
+                else:
+                    self.bt[slot] = bytearray(struct.pack(
+                        "<HBBHBB8H" + "HBB" * 4, preset, key, 100 + preset * 4, preset % len(_PROGRESSIONS),
+                        0x10, 2, *([preset % len(_PATTERNS), (preset + 1) % len(_PATTERNS)] * 4),
+                        0, 0x83, 1, 1, 0x83, 2, ac.BT_NO_RHYTHM, 0x03, 3, 2, 0x83, 4))
+                r[6] = slot
+                return True
+            part = a[1]
+            if part > 1:
+                return False
+            if sub == ac.SUB_BT_SLOT_SET:
+                record = bytearray(self.bt[slot])
+                if record[0:2] == b"\xff\xff":
+                    return False
+                record[part * 20: part * 20 + 20] = a[2:22]
+                if record[0:2] != self.bt[slot][0:2] or record[2] > 11:
+                    return False
+                if record[0:2] != b"\xfe\xff":
+                    if not 40 <= record[3] <= 240 or not 1 <= record[7] <= ac.BT_CHAIN_MAX:
+                        return False
+                    for i in range(4):
+                        if (record[26 + i * 4] & 0x0F) > 6 or record[27 + i * 4] > 15:
+                            return False
+                self.bt[slot] = record
+            r[6], r[7] = slot, part
+            r[8:28] = self.bt[slot][part * 20: part * 20 + 20]
+            return True
+
+        if sub in (ac.SUB_SEQ_CHAIN_GET, ac.SUB_SEQ_CHAIN_SET):
+            sequence = a[0]
+            if sequence >= ac.USER_SEQS:
+                return False
+            if sub == ac.SUB_SEQ_CHAIN_SET:
+                bars, following = a[1], list(a[2:9])
+                if not 1 <= bars <= ac.SEQ_CHAIN_MAX:
+                    return False
+                if any(n != ac.SEQ_CHAIN_SILENT and n >= ac.USER_SEQS for n in following):
+                    return False
+                self.seq_chain[sequence] = [bars] + following
+            r[6] = sequence
+            r[7:15] = bytes(self.seq_chain[sequence])
+            return True
+        if sub == ac.SUB_SG_CHUNK:
+            t = self._sg
+            index, n = a[0] | (a[1] << 8), a[2]
+            if t is None or not 1 <= n <= 7 or index != len(t["notes"]) or index + n > t["count"]:
+                self._sg = None
+                return False
+            for i in range(n):
+                packed = a[3 + i * 3] | (a[4 + i * 3] << 8)
+                step = (packed & 0x7F) | ((packed >> 8) & 0x80)
+                if step != ac.SG_ROW_STEP and step >= t["steps"]:
+                    self._sg = None
+                    return False
+                t["notes"].append((packed, a[5 + i * 3]))
+            r[6] = n
+            return True
+        if sub in (ac.SUB_SG_INFO, ac.SUB_SG_READ, ac.SUB_SG_BEGIN, ac.SUB_SG_COMMIT):
+            sequence = a[0]
+            if sequence >= ac.USER_SEQS or self.seq_store is None:
+                return False
+            pid = 116 + sequence
+            pre = self.seq_store.get(pid)
+            count = len(pre["notes"]) if pre else 0
+            r[6] = sequence
+            if sub == ac.SUB_SG_INFO:
+                struct.pack_into("<H", r, 7, count)
+                if pre:
+                    r[9], r[10], r[11], r[12] = pre["length"] & 0x7F, pre["gate"], pre["timing"], pre["note_value"]
+                struct.pack_into("<HH", r, 14, 2040, 3897)
+                return True
+            if sub == ac.SUB_SG_READ:
+                index, n = a[1] | (a[2] << 8), a[3]
+                if not 1 <= n <= 8 or index >= count:
+                    return False
+                n = min(n, count - index)
+                r[6] = n
+                for i in range(n):
+                    struct.pack_into("<HB", r, 7 + i * 3, *pre["notes"][index + i])
+                return True
+            if sub == ac.SUB_SG_BEGIN:
+                self._sg = None
+                total, steps, gate, timing, note_value = a[1] | (a[2] << 8), a[3], a[4], a[5], a[6]
+                if not (1 <= total <= 2040 and 1 <= steps <= 127 and 1 <= gate <= 100 and timing <= 2 and note_value <= 2):
+                    return False
+                self._sg = {"seq": sequence, "count": total, "steps": steps, "gate": gate,
+                            "timing": timing, "note_value": note_value, "notes": []}
+                r[7] = 0
+                return True
+            t, self._sg = self._sg, None
+            if t is None or t["seq"] != sequence or len(t["notes"]) != t["count"]:
+                return False
+            self.seq_store[pid] = {"type": 1, "note_count": t["count"], "length": t["steps"], "gate": t["gate"],
+                                   "timing": t["timing"], "note_value": t["note_value"], "notes": t["notes"], "mode": 0}
+            return True
+        if sub == ac.SUB_SEQ_FROM_DRUM:
+            sequence, pattern, voice = a[0], a[1] | (a[2] << 8), a[3]
+            if sequence >= ac.USER_SEQS or pattern >= len(_PATTERNS) or voice > 11:
+                return False
+            r[6] = sequence
+            return True
+
+        if sub in (ac.SUB_RFEEL_GET, ac.SUB_RFEEL_SET):
+            if sub == ac.SUB_RFEEL_SET:
+                if a[0] > 1 or a[1] > 11:
+                    return False
+                self.rfeel = [a[0], a[1]]
+            r[6], r[7] = self.rfeel
             return True
 
         return False
@@ -72928,6 +74636,7 @@ class MusicMixin:
         self.mus_nav_layer = 0
         from protocol.virtual_app_config import VirtualAppConfig
         self.mus_app_config = VirtualAppConfig()
+        self.mus_app_config.seq_store = self.mus_seq_user
         self.mus_daw = [0, 0]
         self.mus_lcd_theme = 0
         self.mus_lcd_color = (17, 255, 255)
@@ -73290,6 +74999,8 @@ class MusicMixin:
         for i in range(e["note_count"]):
             packed = e["notes"][i][0] if i < len(e["notes"]) else 0
             timing = (packed & 0x7F) | ((packed >> 8) & 0x80)
+            if timing == 255 and e.get("type", 0) == 0:
+                continue                    # an arp's scale lock entry: never played
             if timing >= e["length"]:
                 return False
         return True
@@ -79777,9 +81488,14 @@ class DelayMusicTab(QScrollArea):
 class MicrotonalNotesTab(QScrollArea):
     """The note keys of the tuning the keyboard is using, to assign like any
     other key: the tuning and the root key at the top (so there is no need to
-    go to the Microtonal tab to change them), then one button per note, named
-    after the pitch it plays, one group per period (octave). Only on show while
-    microtonal mode is on."""
+    go to the Microtonal tab to change them), then one square button per note,
+    named after the pitch it plays. Each period (octave) is a block with its
+    name at the left; inside it the notes stand in small clusters, one per
+    ordinary note they are nearest to (C, C#, D ...), so a tuning with many
+    steps (31 equal) reads as "the notes around C, the notes around C#" and not
+    as one long line. Only on show while microtonal mode is on."""
+
+    LINE_MAX = 17        # buttons to a line, at most, before a period goes onto a second line
 
     keycode_changed = pyqtSignal(str)
     LOWEST_PITCH, HIGHEST_PITCH = 2350.0, 9600.0     # C0 (a quarter tone under it still counts) up to B5, in cents
@@ -79825,7 +81541,8 @@ class MicrotonalNotesTab(QScrollArea):
         self.hint = QLabel(tr(
             "MicrotonalNotesTab",
             "Click a key on the keyboard above, then a note here. Each button is one step of the tuning: the nearest "
-            "ordinary note and how many cents off it the key really sounds. The root and its octaves are outlined. "
+            "ordinary note and how many cents off it the key really sounds. Notes nearest the same ordinary note "
+            "stand together. The root and its octaves are outlined. "
             "KeySplit and TripleSplit are off in microtonal mode; their keys are used for the notes above and below "
             "the 72 main ones."))
         self.hint.setWordWrap(True)
@@ -79835,6 +81552,8 @@ class MicrotonalNotesTab(QScrollArea):
         self.grid_holder = QWidget()
         self.grid = QGridLayout(self.grid_holder)
         self.grid.setSpacing(3)
+        self.grid.setHorizontalSpacing(8)
+        self.grid.setColumnStretch(1, 1)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.main_layout.addWidget(self.grid_holder)
         self.main_layout.addStretch(1)
@@ -79868,16 +81587,21 @@ class MicrotonalNotesTab(QScrollArea):
         """Fill the tuning list and lay the buttons out again for the tuning and root now in use."""
         import microtonal as mt
         from microtonal import microtonal, describe_pitch, note_name, offset_text
-        while self.grid.count():
-            item = self.grid.takeAt(0)
-            gone = item.widget()
-            if gone is not None:
-                gone.setParent(None)        # (out of the picture at once, not at the next idle moment)
-                gone.deleteLater()
+        def empty(layout):
+            while layout.count():
+                item = layout.takeAt(0)
+                gone = item.widget()
+                if gone is not None:
+                    gone.setParent(None)        # (out of the picture at once, not at the next idle moment)
+                    gone.deleteLater()
+                elif item.layout() is not None:
+                    empty(item.layout())
+        empty(self.grid)
         self.buttons = []
         self.button_index = []
         state = microtonal()
         scale = state.scale() if state.enabled() else None
+        row_of = lambda line: line.grid_row
         self._quiet = True
         try:
             self.tuning.clear()
@@ -79899,8 +81623,7 @@ class MicrotonalNotesTab(QScrollArea):
             self.count.setText(tr("MicrotonalNotesTab", "Microtonal mode is off"))
             return
         steps, root = scale["steps"], state.root()
-        lines_per_period = (steps + 11) // 12      # at most twelve to a line, so it fits the window
-        per_line = (steps + lines_per_period - 1) // lines_per_period
+        lines_per_period = (steps + self.LINE_MAX - 1) // self.LINE_MAX
         first = root - mt.FIRST_MIDI_NOTE          # the root's note number
         period = -((first - mt.NOTE_LOW + steps - 1) // steps)
         row = 0
@@ -79908,7 +81631,7 @@ class MicrotonalNotesTab(QScrollArea):
             start = first + period * steps
             if start >= mt.NOTE_HIGH:
                 break
-            shown = False
+            clusters = []           # [nearest ordinary note, [buttons]], in order
             for degree in range(steps):
                 index = start + degree
                 if not mt.NOTE_LOW <= index < mt.NOTE_HIGH:
@@ -79921,7 +81644,8 @@ class MicrotonalNotesTab(QScrollArea):
                 if offset_text(off):
                     text += "\n" + offset_text(off)
                 button = SquareButton()
-                button.setRelSize(KEYCODE_BTN_RATIO * 0.85)
+                button.setRelSize(KEYCODE_BTN_RATIO * 0.9)
+                button.setFixedSize(button.sizeHint())      # square, whatever room the line has
                 button.setText(text)
                 where = tr("MicrotonalNotesTab", "a main note key")
                 if index >= mt.NOTE_KEYS:
@@ -79932,18 +81656,51 @@ class MicrotonalNotesTab(QScrollArea):
                 if degree == 0:
                     button.setStyleSheet("font-weight: bold; border: 2px solid palette(highlight);")
                 button.clicked.connect(lambda _, i=index: self._emit(i))
-                self.grid.addWidget(button, row + degree // per_line, degree % per_line)
+                if not clusters or clusters[-1][0] != nearest:
+                    clusters.append([nearest, []])
+                clusters[-1][1].append(button)
                 self.buttons.append(button)
                 self.button_index.append(index)
-                shown = True
-            if shown:
-                row += lines_per_period
+            if clusters:
+                # the period's name, then its clusters over as many lines as it needs
+                total = sum(len(c[1]) for c in clusters)
+                name = QLabel(note_name(clusters[0][0]) if 0 <= clusters[0][0] <= 127 else "")
+                name.setStyleSheet("color: palette(dark); font-weight: bold;")
+                name.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.grid.addWidget(name, row, 0)
+                line, done, used = self._new_line(row), 0, 0
+                for _, cluster in clusters:
+                    # onto the next line once this one has its share of the period
+                    if used and (done * lines_per_period >= total * (row_of(line) - row + 1)
+                                 or used + len(cluster) > self.LINE_MAX):
+                        line.addStretch(1)
+                        line, used = self._new_line(row_of(line) + 1), 0
+                    if used:
+                        line.addSpacing(12)
+                    box = QHBoxLayout()
+                    box.setSpacing(2)
+                    for button in cluster:
+                        box.addWidget(button)
+                    line.addLayout(box)
+                    used += len(cluster)
+                    done += len(cluster)
+                line.addStretch(1)
+                row = row_of(line) + 1
                 spacer = QWidget()
-                spacer.setFixedHeight(5)
+                spacer.setFixedHeight(8)
                 self.grid.addWidget(spacer, row, 0)
                 row += 1
             period += 1
         self.count.setText(tr("MicrotonalNotesTab", "{} notes, {} to the octave").format(len(self.buttons), steps))
+
+    def _new_line(self, row):
+        """A line of clusters in the grid's second column; its row is kept on it."""
+        line = QHBoxLayout()
+        line.setSpacing(0)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.grid_row = row
+        self.grid.addLayout(line, row, 1)
+        return line
 
     def recreate_buttons(self, keycode_filter=None):
         self.rebuild()
@@ -80777,6 +82534,81 @@ class TabbedKeycodes(QWidget):
             # but mark dirty so replay recreates buttons to be safe.
             self._basic_dirty = True
 
+"""Step sequences of any size (Classic View rows): the app's commands against
+the demo keyboard's."""
+import struct
+import unittest
+
+from protocol import app_config as ac
+from protocol.virtual_app_config import VirtualAppConfig
+
+
+class _Keyboard:
+    """Just enough of a keyboard for AppConfig: packets go to the demo handler."""
+
+    dev = None
+
+    def __init__(self):
+        self.virtual = VirtualAppConfig()
+        self.virtual.seq_store = {}
+
+    def _create_hid_packet(self, command, sub, data):
+        packet = bytearray(32)
+        packet[0:4] = bytes([0x7D, 0x00, 0x4D, command])
+        packet[4] = sub
+        if data:
+            packet[6:6 + len(data)] = bytes(data)
+        return bytes(packet)
+
+    def usb_send(self, dev, packet, retries=1):
+        return bytes(self.virtual.handle(bytearray(packet)))
+
+
+def entry(step, velocity, note):
+    packed = (step & 0x7F) | ((velocity & 0x7F) << 7) | ((step & 0x80) << 8)
+    return struct.pack("<HB", packed, ((note // 12) << 4) | (note % 12))
+
+
+class TestBigSequence(unittest.TestCase):
+
+    def setUp(self):
+        self.kb = _Keyboard()
+        self.config = ac.AppConfig(self.kb)
+
+    def pattern(self, rows, hits):
+        data = b"".join(entry(ac.SG_ROW_STEP, ac.SG_F_MUTE if i == 1 else 0, 36 + i) for i in range(rows))
+        return data + b"".join(entry(i % 64, 100, 36 + i % rows) for i in range(hits))
+
+    def test_empty(self):
+        info = self.config.sg_info(3)
+        self.assertEqual(info["count"], 0)
+        self.assertFalse(info["open"])
+
+    def test_round_trip_sizes(self):
+        for hits in (1, 6, 7, 8, 244, 250, 251, 500, 2028):
+            data = self.pattern(12, hits)
+            self.assertEqual(self.config.sg_write(5, data, 64, 80, 0, 2), "ok")
+            info = self.config.sg_info(5)
+            self.assertEqual(info["count"], 12 + hits)
+            self.assertEqual((info["steps"], info["gate"], info["note_value"]), (64, 80, 2))
+            self.assertEqual(self.config.sg_read(5, info["count"]), data)
+
+    def test_refused_leaves_the_old_one(self):
+        good = self.pattern(4, 20)
+        self.assertEqual(self.config.sg_write(0, good, 32, 80, 0, 2), "ok")
+        bad = self.pattern(4, 20) + entry(40, 100, 36)          # a step past the end
+        self.assertIsNone(self.config.sg_write(0, bad, 32, 80, 0, 2))
+        self.assertIsNone(self.config.sg_write(0, b"", 32, 80, 0, 2))
+        self.assertIsNone(self.config.sg_write(0, good, 200, 80, 0, 2))
+        self.assertEqual(self.config.sg_read(0, 24), good)
+
+    def test_out_of_range(self):
+        self.assertIsNone(self.config.sg_info(ac.USER_SEQS))
+        self.assertIsNone(self.config.sg_read(2, 5))
+
+
+if __name__ == "__main__":
+    unittest.main()
 """Tests for the keyboard clone conversions."""
 import struct
 import unittest
