@@ -14842,9 +14842,9 @@ class EncoderAssignWidget(QWidget):
         self.buttons[index].setText(Keycode.label(keycode))
         if index == 3:
             import key_catalog
-            from widgets.key_picker import family_qcolor
+            from widgets.key_picker import code_qcolor
             family = key_catalog.family_of(keycode) if keycode not in ("KC_NO", "KC_TRNS") else ""
-            self.sustain_btn.family_color = family_qcolor(family) if family else None
+            self.sustain_btn.family_color = code_qcolor(keycode) if family else None
             self.sustain_btn.update()
 
     def on_button_clicked(self, index):
@@ -15968,6 +15968,18 @@ class KeymapEditor(BasicEditor):
         self.screen_panel.set_configurator(configurator)
         self._update_screen_preview()
 
+    def set_quickbuild_reference(self, overview):
+        """The Quick Build page's list: the information panel reads a Quick Build key's
+        function from it and changes it through it."""
+        self.info_panel.set_quickbuild_source(overview)
+
+    def set_editor_opener(self, opener, sets_page=None):
+        """`opener(code_id)` opens the editor page of a key that has one (the panel's "Open
+        editor" button); `sets_page` is the SmartChord Sets tab, for a set key's chords."""
+        self.info_panel.set_editor_opener(opener)
+        if sets_page is not None:
+            self.info_panel.set_sets_source(sets_page)
+
     def _update_screen_preview(self):
         try:
             self.encoder_assign.screen_preview.set_state(self.screen_panel.style(), self.screen_panel.colour())
@@ -16016,6 +16028,7 @@ class KeymapEditor(BasicEditor):
         code = self._selected_code()
         if code in ("KC_NO",):
             code = ""
+        self.info_panel.set_selected_code(code)
         if self._info_hover:
             return
         self.info_panel.show_key(self._info_focus or code)
@@ -16042,8 +16055,6 @@ class KeymapEditor(BasicEditor):
     def _put_on_selected(self, code):
         if not code:
             return
-        from widgets.key_picker import store
-        store().add_recent(code)
         self.on_keycode_changed(code)
 
     def on_encoder_keycode_dropped(self, index, code_id):
@@ -16065,8 +16076,6 @@ class KeymapEditor(BasicEditor):
         self.set_encoder_keycode(index, code_id)
         self.encoder_assign.buttons[index].setChecked(True)
         self.encoder_assign.selected_button = index
-        from widgets.key_picker import store
-        store().add_recent(code_id)
         self._update_info()
 
     # ---- size ---------------------------------------------------------------------------
@@ -16124,6 +16133,7 @@ class KeymapEditor(BasicEditor):
             self.current_layer = 0
             self.on_layout_changed()
 
+            self.tabbed_keycodes.set_keyboard(self.keyboard)
             self.tabbed_keycodes.recreate_keycode_buttons()
             # NOTE: the shared tray (TabbedKeycodes.tray) is deliberately NOT
             # recreated here. Every KeymapEditor.rebuild() runs inside
@@ -16232,7 +16242,7 @@ class KeymapEditor(BasicEditor):
         self._update_nav_layer_display()
 
         import key_catalog
-        from widgets.key_picker import family_qcolor
+        from widgets.key_picker import code_qcolor
         for widget in self.container.widgets:
             code = self.code_for_widget(widget)
             KeycodeDisplay.display_keycode(widget, code)
@@ -16243,7 +16253,7 @@ class KeymapEditor(BasicEditor):
                 family = ""
             if code in ("KC_NO", "KC_TRNS"):
                 family = ""
-            widget.family_color = family_qcolor(family) if family else None
+            widget.family_color = code_qcolor(code) if family else None
         self._refresh_joystick_overlays()
         self.container.update()
         self.container.updateGeometry()
@@ -16620,8 +16630,6 @@ class KeymapEditor(BasicEditor):
             self.set_key_encoder(code_id)
         else:
             self.set_key_matrix(code_id)
-        from widgets.key_picker import store
-        store().add_recent(code_id)
         self.on_key_clicked()
 
     def on_encoder_clicked(self):
@@ -33122,7 +33130,7 @@ list can be changed from here. Older firmware has no such command, so there
 the list is read-only: it is read out of the keyboard's settings image with
 the same read command "Save keyboard clone" uses."""
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QDialog,
                              QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QAbstractItemView,
                              QFormLayout, QDialogButtonBox, QSpinBox)
@@ -33408,20 +33416,17 @@ def read_assignments_from_image(keyboard):
     return [tuple(data[2 + i * 3: 5 + i * 3]) for i in range(QUICKBUILD_COUNT)]
 
 
-class ChangeDialog(QDialog):
-    """Choose what one QuickBuild does."""
+class ChangeForm(QWidget):
+    """What one QuickBuild does, as a form: the category, which one of it, and for a
+    chord its inversion or for a CC message what to send. The "Rebind function" dialog
+    and the Keymap page's information panel both show this form."""
 
-    def __init__(self, parent, number, category, slot, flags, cc_keycode_now=0, cc_channel_now=0):
+    changed = pyqtSignal()          # something on the form was changed by hand
+
+    def __init__(self, parent=None, compact=False):
         super().__init__(parent)
-        self.setWindowTitle(tr("QuickBuild", "Rebind function: QuickBuild {}").format(number))
-        self.setMinimumWidth(380)
-
+        self._filling = False
         self.kind = ArrowComboBox()
-        self.kind.addItem(tr("QuickBuild", "Not set"), QB_UNSET)
-        for offered in OFFERED:
-            self.kind.addItem(tr("QuickBuild", CATEGORIES[offered][0]), offered)
-        if category != QB_UNSET and category not in OFFERED and category in CATEGORIES:
-            self.kind.addItem(tr("QuickBuild", CATEGORIES[category][0]), category)
         self.which = ArrowComboBox()
         self.which.setMaxVisibleItems(18)
         self.inversion = ArrowComboBox()
@@ -33430,6 +33435,7 @@ class ChangeDialog(QDialog):
             self.inversion.addItem(tr("QuickBuild", "Inversion {}").format(n), n)
 
         form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
         form.addRow(tr("QuickBuild", "Category:"), self.kind)
         self.which_label = QLabel(tr("QuickBuild", "Function:"))
         form.addRow(self.which_label, self.which)
@@ -33437,14 +33443,7 @@ class ChangeDialog(QDialog):
         form.addRow(self.inversion_label, self.inversion)
 
         # CC message: what to send
-        self._cc_keycode_now = cc_keycode_now
         self.cc_kind = ArrowComboBox()
-        now = cc_parts(cc_keycode_now) if category == 21 else ("cc", 0, 0)
-        if now is None:
-            # made on the keyboard, of a kind this dialog cannot make: can be kept
-            self.cc_kind.addItem(tr("QuickBuild", "Keep: {}").format(describe_cc(cc_keycode_now)), "keep")
-        for key, label, _, _, _ in CC_KINDS:
-            self.cc_kind.addItem(tr("QuickBuild", label), key)
         self.cc_number = QSpinBox()
         self.cc_number.setRange(0, 127)
         self.cc_value = QSpinBox()
@@ -33453,11 +33452,6 @@ class ChangeDialog(QDialog):
         self.cc_channel.addItem(tr("QuickBuild", "The keyboard's channel"), 0)
         for channel in range(1, 17):
             self.cc_channel.addItem(tr("QuickBuild", "Channel {}").format(channel), channel)
-        if now is not None:
-            self.cc_kind.setCurrentIndex(max(0, self.cc_kind.findData(now[0])))
-            self.cc_number.setValue(now[1])
-            self.cc_value.setValue(now[2])
-        self.cc_channel.setCurrentIndex(max(0, self.cc_channel.findData(cc_channel_now if category == 21 else 0)))
         self.cc_kind_label = QLabel(tr("QuickBuild", "Sends:"))
         self.cc_number_label = QLabel(tr("QuickBuild", "CC number:"))
         self.cc_value_label = QLabel(tr("QuickBuild", "Value:"))
@@ -33466,39 +33460,74 @@ class ChangeDialog(QDialog):
         form.addRow(self.cc_number_label, self.cc_number)
         form.addRow(self.cc_value_label, self.cc_value)
         form.addRow(self.cc_channel_label, self.cc_channel)
-        self.cc_kind.currentIndexChanged.connect(lambda _: self.show_cc_fields())
+        if compact:
+            # (a narrow panel: the lists may be narrower than their longest entry)
+            form.setVerticalSpacing(4)
+            for combo in (self.kind, self.which, self.inversion, self.cc_kind, self.cc_channel):
+                combo.setSizeAdjustPolicy(combo.AdjustToMinimumContentsLengthWithIcon)
+                combo.setMinimumContentsLength(8)
+        self.setLayout(form)
 
-        note = QLabel(tr(
-            "QuickBuild",
-            "This chooses what the key does. Something that has not been made yet (an empty "
-            "arpeggio, delay, fader and so on) still needs setting up, on its tab here or on the keyboard."))
-        note.setWordWrap(True)
-        note.setStyleSheet("color: palette(dark); font-size: 9pt;")
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-
-        layout = QVBoxLayout()
-        layout.addLayout(form)
-        layout.addWidget(note)
-        layout.addWidget(buttons)
-        self.setLayout(layout)
-
-        self._flags = flags
-        self._category = category       # what the QuickBuild is now (see result_values)
-        self._slot = slot
-        self.kind.setCurrentIndex(max(0, self.kind.findData(category)))
+        self._flags = 0
+        self._category = QB_UNSET       # what the QuickBuild is now (see result_values)
+        self._slot = 0
+        self._cc_keycode_now = 0
         self.kind.currentIndexChanged.connect(lambda _: self.on_kind_changed())
-        self.fill_slots(slot)
-        self.show_inversion()
+        self.cc_kind.currentIndexChanged.connect(lambda _: self.show_cc_fields())
+        for combo in (self.which, self.inversion, self.cc_kind, self.cc_channel):
+            combo.currentIndexChanged.connect(lambda _: self._touched())
+        for spin in (self.cc_number, self.cc_value):
+            spin.valueChanged.connect(lambda _: self._touched())
+
+    def _touched(self):
+        if not self._filling:
+            self.changed.emit()
+
+    def set_values(self, category, slot, flags, cc_keycode_now=0, cc_channel_now=0):
+        """Show what the QuickBuild is now."""
+        self._filling = True
+        try:
+            self._flags = flags
+            self._category = category
+            self._slot = slot
+            self._cc_keycode_now = cc_keycode_now
+            self.kind.clear()
+            self.kind.addItem(tr("QuickBuild", "Not set"), QB_UNSET)
+            for offered in OFFERED:
+                self.kind.addItem(tr("QuickBuild", CATEGORIES[offered][0]), offered)
+            if category != QB_UNSET and category not in OFFERED and category in CATEGORIES:
+                self.kind.addItem(tr("QuickBuild", CATEGORIES[category][0]), category)
+            self.cc_kind.clear()
+            now = cc_parts(cc_keycode_now) if category == 21 else ("cc", 0, 0)
+            if now is None:
+                # made on the keyboard, of a kind this form cannot make: can be kept
+                self.cc_kind.addItem(tr("QuickBuild", "Keep: {}").format(describe_cc(cc_keycode_now)), "keep")
+            for key, label, _, _, _ in CC_KINDS:
+                self.cc_kind.addItem(tr("QuickBuild", label), key)
+            if now is not None:
+                self.cc_kind.setCurrentIndex(max(0, self.cc_kind.findData(now[0])))
+                self.cc_number.setValue(now[1])
+                self.cc_value.setValue(now[2])
+            self.cc_channel.setCurrentIndex(max(0, self.cc_channel.findData(cc_channel_now if category == 21 else 0)))
+            self.kind.setCurrentIndex(max(0, self.kind.findData(category)))
+            self.fill_slots(slot)
+            self.show_inversion()
+        finally:
+            self._filling = False
 
     def on_kind_changed(self):
         # Another category starts on its first entry in root position; going
         # back to the one the QuickBuild has shows what it has again.
+        if self._filling:
+            return
         same = self.kind.currentData() == self._category
-        self.fill_slots(self._slot if same else 0)
-        self.show_inversion()
+        self._filling = True
+        try:
+            self.fill_slots(self._slot if same else 0)
+            self.show_inversion()
+        finally:
+            self._filling = False
+        self.changed.emit()
 
     def show_inversion(self):
         same = self.kind.currentData() == self._category
@@ -33531,6 +33560,8 @@ class ChangeDialog(QDialog):
         kind = next((k for k in CC_KINDS if k[0] == key), None)
         uses_cc = is_cc and kind is not None and kind[2]
         uses_value = is_cc and kind is not None and kind[3]
+        if self.kind.currentData() is None:
+            return              # (the lists are being filled)
         for widget, visible in ((self.cc_kind, is_cc), (self.cc_kind_label, is_cc),
                                 (self.cc_number, uses_cc), (self.cc_number_label, uses_cc),
                                 (self.cc_value, uses_value), (self.cc_value_label, uses_value),
@@ -33570,6 +33601,40 @@ class ChangeDialog(QDialog):
         return category, slot, flags
 
 
+class ChangeDialog(QDialog):
+    """Choose what one QuickBuild does."""
+
+    def __init__(self, parent, number, category, slot, flags, cc_keycode_now=0, cc_channel_now=0):
+        super().__init__(parent)
+        self.setWindowTitle(tr("QuickBuild", "Rebind function: QuickBuild {}").format(number))
+        self.setMinimumWidth(380)
+        self.form = ChangeForm(self)
+        self.form.set_values(category, slot, flags, cc_keycode_now, cc_channel_now)
+
+        note = QLabel(tr(
+            "QuickBuild",
+            "This chooses what the key does. Something that has not been made yet (an empty "
+            "arpeggio, delay, fader and so on) still needs setting up, on its tab here or on the keyboard."))
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(dark); font-size: 9pt;")
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout()
+        layout.addWidget(self.form)
+        layout.addWidget(note)
+        layout.addWidget(buttons)
+        self.setLayout(layout)
+
+    def result_values(self):
+        return self.form.result_values()
+
+    def cc_values(self):
+        return self.form.cc_values()
+
+
 class QuickBuildOverview(QWidget):
     """The list of the 100 QuickBuilds and what each one does."""
 
@@ -33583,6 +33648,7 @@ class QuickBuildOverview(QWidget):
         self.can_change = False
         self.cc = {}            # QuickBuild number -> (keycode, channel), for CC messages
         self.details = {}       # QuickBuild number -> more about what is in its slot
+        self.listeners = []     # called when the assignments were read again or one was changed
 
         title = QLabel(tr("QuickBuild", "QuickBuild"))
         title.setStyleSheet("font-weight: bold; font-size: 14pt;")
@@ -33672,6 +33738,13 @@ class QuickBuildOverview(QWidget):
         text += tr("QuickBuild", "The other tabs edit what the QuickBuilds play.")
         self.description.setText(text)
 
+    def _notify(self):
+        for listener in list(self.listeners):
+            try:
+                listener()
+            except RuntimeError:
+                self.listeners.remove(listener)      # (its widget is gone)
+
     def set_keyboard(self, keyboard, app_config):
         self.keyboard = keyboard
         self.app_config = app_config
@@ -33679,6 +33752,7 @@ class QuickBuildOverview(QWidget):
         self.loaded_for = None
         self.can_change = False
         self.fill()
+        self._notify()
 
     def load_if_needed(self):
         """Called when the page comes into view: read once per keyboard."""
@@ -33707,6 +33781,7 @@ class QuickBuildOverview(QWidget):
                     self.load_detail(qb)
         self.set_description()
         self.fill()
+        self._notify()
 
     def load_detail(self, qb):
         """Ask the keyboard what is in the slot a QuickBuild points at, where
@@ -33826,6 +33901,7 @@ class QuickBuildOverview(QWidget):
         scroll = self.table.verticalScrollBar().value()
         self.fill()
         self.table.verticalScrollBar().setValue(scroll)
+        self._notify()
         return True
 
 
@@ -48381,15 +48457,16 @@ else:
 # SPDX-License-Identifier: GPL-2.0-or-later
 """What the key picker shows: one table for every key that can be put on the keyboard.
 
-Each key belongs to a family (the 14 categories of the picker's sidebar), sits in a group
+Each key belongs to a family (the categories of the picker's sidebar), sits in a group
 under a small heading, and may carry search keywords and a Basic / Advanced mark. Big
 numbered sets (Mute Loop 1-8, Quick Build 1-100, CC number and value ...) are one Pick:
 a single tile whose number or variant is chosen on the tile.
 
 Nothing here draws anything (see widgets/key_picker.py) and nothing here changes a
 code_id: ids are what saved keymaps store. Keys that are registered only so an old keymap
-still shows a name (see unsupported_ids in keycodes.py) and the keys in HIDDEN_IDS are
-left out of the picker and of search.
+still shows a name (see unsupported_ids in keycodes.py) and the keys hidden_ids() gives
+(dead keys, keys hidden by choice, keys that take another key inside) are left out of the
+picker and of search.
 
 Run `python key_catalog.py` for the audit: every supported code_id that no category,
 picker tile or picture reaches.
@@ -48400,24 +48477,31 @@ import re
 # (key, name, colour on light themes, colour on dark themes, shown in Basic mode)
 # Order: the sidebar's left column top to bottom, then its right column.
 FAMILIES = [
-    ("notes", "Notes", "#3b82f6", "#7ab0ff", True),
-    ("pitch", "Pitch & Feel", "#6366f1", "#a5a8ff", False),
+    ("computer", "Keyboard", "#475569", "#c3cad6", True),
+    ("notes", "MIDI", "#3b82f6", "#7ab0ff", True),
+    ("split", "Key Split", "#6366f1", "#a5a8ff", False),
     ("loop", "Loop", "#f97316", "#ff9d4d", True),
     ("sequence", "Sequence", "#ca8a04", "#f0c246", False),
     ("arp", "Arp", "#65a30d", "#a3d94a", False),
-    ("chords", "Chords", "#059669", "#3ddba0", True),
+    ("chords", "SmartChord", "#059669", "#3ddba0", True),
     ("drums", "Drums & Backing", "#0d9488", "#3fd9cb", True),
     ("tempo", "Tempo & FX", "#0891b2", "#4fcdf0", True),
     ("screen", "Screen & Lights", "#db2777", "#ff7ab8", True),
     ("quick", "Quick Build", "#9333ea", "#c58bff", False),
+    ("midi", "Advanced MIDI", "#e11d48", "#ff7a93", False),
     ("settings", "Settings", "#64748b", "#b3bfd0", False),
-    ("midi", "MIDI", "#e11d48", "#ff7a93", False),
-    ("computer", "Computer", "#475569", "#c3cad6", True),
     ("layers", "Layers & Keys", "#ea580c", "#ffa066", True),
+    ("custom", "Custom Keys", "#92400e", "#e0a070", False),
+    ("daw", "DAW Control", "#1d4ed8", "#8fb0ff", False),
+    ("gaming", "Gaming", "#a21caf", "#ec8cf5", False),
 ]
 FAMILY_NAMES = {key: name for key, name, _l, _d, _b in FAMILIES}
 FAMILY_BASIC = {key: basic for key, _n, _l, _d, basic in FAMILIES}
-SIDEBAR_ROWS = 7        # two columns of seven
+SIDEBAR_COLUMNS = 3     # with every family shown; Basic mode's eight go in two columns
+
+
+# The Triple split keys have a colour of their own, to tell them from the Key split keys.
+TRIPLE_SPLIT_COLOUR = ("#16a34a", "#5fe08e")
 
 
 def family_colour(family, dark=False):
@@ -48431,6 +48515,30 @@ def family_colour(family, dark=False):
 # Keys the firmware does not handle: registered (an old keymap still shows their name)
 # but never offered.
 HIDDEN_IDS = {"LOOP_QUANTIZE", "CHORD_PROG_STOP", "MI_SCAN", "DM_ADVANCED_OVERDUB"}
+
+# Keys that work but are left out of the picker by choice.
+HIDDEN_BY_CHOICE = (
+    {"RESET_QUICKBUILDS", "DM_SAVE_ALL"} | {"DM_SAVE_{}".format(i) for i in range(1, 9)}
+    # pedals and playing keys that are not used
+    | {"MI_SOST", "MI_SOFT", "MI_LEG", "MI_PORT", "MI_MOD", "MI_TRUE_SUS_TOG"}
+    # arp and sequencer: done from Quick Build now
+    | {"ARP_NEXT_PRESET", "ARP_PREV_PRESET", "ARP_SYNC_MODE", "SEQ_NEXT_PRESET", "SEQ_PREV_PRESET", "SEQ_SYNC_MODE"}
+    | {"KC_NO", "KC_TRNS"}
+    | {"COLORBLIND_TOGGLE", "RGB_LAYERSAVE", "RGB_LAYER_CUSTOM"} | {"RGB_LAYERRECORD{}".format(i) for i in range(12)}
+)
+
+
+def chosen_hidden_ids():
+    """HIDDEN_BY_CHOICE and the layer keys of the kinds not offered (Tap-toggle, Go to)."""
+    import keycodes.keycodes as K
+    layers = list(getattr(K, "KEYCODES_LAYERS_TT", [])) + list(getattr(K, "KEYCODES_LAYERS_TO", []))
+    return set(HIDDEN_BY_CHOICE) | {kc.code_id for kc in layers}
+
+
+def masked_ids():
+    """Keys that take another key inside (Shift + a key, Layer-Tap ...): not offered."""
+    import keycodes.keycodes as K
+    return {kc.code_id for kc in list(K.KEYCODES_KC) + list(K.KEYCODES_LAYERS_LT)}
 
 # Better names than the (often abbreviated, three-line) text on the key.
 NAMES = {
@@ -48496,7 +48604,7 @@ class Pick:
     """
 
     def __init__(self, label, options=None, kind="menu", code_fn=None, lo=0, hi=127, default=None,
-                 unit="", desc="", kw="", advanced=False):
+                 unit="", desc="", kw="", advanced=False, name_fmt=None):
         self.label = label
         self.kind = kind
         self.options = options or []
@@ -48506,8 +48614,10 @@ class Pick:
         self.desc = desc
         self.kw = kw
         self.advanced = advanced
+        self.name_fmt = name_fmt        # the key's name from its choice: "Random {}" -> "Random Rock"
         self.family = ""
         self.group = ""
+        self.colour = None              # (light, dark) when its group has a colour of its own
         self._default = default
 
     @property
@@ -48529,8 +48639,17 @@ class Pick:
             return self._default
         if self.kind == "menu":
             flat = self.flat_options()
+            # a list that runs from below zero to above it (octaves) starts on 0, its middle
+            signed = {}
+            for text, code in flat:
+                if re.match(r"^\s*[+-]?\s*\d+$", text):
+                    signed[int(text.replace(" ", ""))] = code
+            if len(signed) == len(flat) and signed and min(signed) < 0 < max(signed) and 0 in signed:
+                return signed[0]
             return flat[0][1] if flat else None
         if self.kind == "number":
+            if self.lo < 0 <= self.hi:
+                return self.code_fn(0)
             return self.code_fn(max(self.lo, min(self.hi, 1)))
         if self.kind == "cc":
             return "MI_CC_1_127"
@@ -48561,8 +48680,29 @@ class Pick:
             return "{} to {}".format(m.group(1), m.group(2)) if m else None
         return None
 
+    @staticmethod
+    def shown(text, code_id):
+        """One choice in the list: "Intro (Macro 0)" when the user named that macro, toggle,
+        arpeggio, sequence or delay, or else `text`."""
+        custom = custom_name(code_id)
+        return "{} ({})".format(custom, text) if custom else text
+
+    def chip_shown(self, code_id):
+        """The text on the tile's chip: the user's name for the slot, or chip_text."""
+        return custom_name(code_id) or self.chip_text(code_id)
+
     def number_text(self, value):
+        if self.lo < 0:
+            value = "{:+d}".format(value) if value else "0"       # "+5", "0", "-5"
         return "{} {}".format(self.unit, value).strip() if self.unit else str(value)
+
+    def entries(self):
+        """Every choice of a menu or number pick as (text, code_id), in list order."""
+        if self.kind == "menu":
+            return [(self.shown(text, code), code) for text, code in self.flat_options()]
+        if self.kind == "number":
+            return [(self.number_text(v), self.code_fn(v)) for v in range(self.lo, self.hi + 1)]
+        return []
 
     def value_of(self, code_id):
         if self.kind != "number" or not code_id:
@@ -48584,8 +48724,9 @@ class Pick:
 class Special:
     """A picture in place of tiles: the piano, the computer keyboard, the gamepad, the chord lists."""
 
-    def __init__(self, kind, codes=(), advanced=False):
+    def __init__(self, kind, codes=(), advanced=False, zone="MI"):
         self.kind = kind
+        self.zone = zone                # the piano's notes: "MI", "MI_SPLIT" or "MI_SPLIT2"
         self.code_list = list(codes)
         self.advanced = advanced
         self.family = ""
@@ -48603,8 +48744,11 @@ class Adv:
 
 
 class Group:
-    def __init__(self, heading, items, advanced=False, kw=""):
+    def __init__(self, heading, items, advanced=False, kw="", alias=False, colour=None, join=False):
         self.heading = heading
+        self.join = join                # no heading: its tiles carry on in the row of the group before
+        self.colour = colour            # (light, dark): these keys' own colour, in place of the family's
+        self.alias = alias              # the keys are shown here as well as in their own family
         self.items = items              # code_id strings, Pick, Special
         self.advanced = advanced
         self.kw = kw
@@ -48642,17 +48786,19 @@ def _template(template):
 
 _catalog = None
 _index = None
+_hidden = None
 
 
 def invalidate():
     """The keycode tables were rebuilt (another keyboard, macros added): build the catalog again on next use."""
-    global _catalog, _index
+    global _catalog, _index, _hidden
     _catalog = None
     _index = None
+    _hidden = None
 
 
 def catalog():
-    """{family: [Group, ...]} for all 14 families."""
+    """{family: [Group, ...]} for every family."""
     global _catalog
     if _catalog is None:
         _catalog = _build()
@@ -48683,46 +48829,53 @@ def _build():
 
     cat = {}
 
+    # Pickers shown in two families are made twice (a Pick knows the one place it sits).
+    def channel_pick():
+        return Pick("Channel", opts(K.KEYCODES_MIDI_CHANNEL, "Channel"), desc="Moves the keyboard to a MIDI channel.")
+
+    def articulation_pick():
+        return Pick("Articulation", opts(K.KEYCODES_HE_VELOCITY_CURVE),
+                    desc="Chooses how key travel turns into loudness: the playing style.",
+                    kw="velocity curve playing style")
+
+    def transpose_pick():
+        return Pick("Transpose\nTo", kind="number", code_fn=_signed("MI_TRNS_SET_"), lo=-64, hi=64,
+                    default="MI_TRNS_SET_0", desc="Sets the transpose to a number of semitones, up or down.",
+                    kw="semitone key")
+
+    def quick_build_pick():
+        return Pick("Quick\nBuild", kind="number", code_fn=_template("QB_MASTER_{}"), lo=1, hi=100, default="QB_MASTER_1",
+                    desc="A Quick Build key: set up on the keyboard as an arpeggio, sequence, delay, chord, loop, backing "
+                         "track and more. Each of the 100 keeps its own set-up.",
+                    kw="quickbuild qb backing track rhythm arpeggio sequence delay chord")
+
     # ------------------------------------------------------------------ Notes
     note_ids = [kc.code_id for kc in K.KEYCODES_MIDI_BASIC if kc.code_id.startswith("MI_")
                 and kc.code_id not in ("MI_ALLOFF", "MI_SUS", "MI_CHORD_99")]
     split_ids = [kc.code_id for kc in K.KEYCODES_MIDI_SPLIT if kc.code_id.startswith("MI_SPLIT_")]
     split2_ids = [kc.code_id for kc in K.KEYCODES_MIDI_SPLIT2 if kc.code_id.startswith("MI_SPLIT2_")]
+    def set_pick():
+        return Pick("SmartChord\nSet", opts(K.KEYCODES_MIDI_SMARTCHORD_SETS, "Set"),
+                    desc="Turns on a SmartChord set: every key plays its own chord. The side panel shows the "
+                         "set's chords.", kw="smartchord chord set")
+
+    # The everyday page: the piano, then the keys used most.
     cat["notes"] = [
-        Group("", [Special("piano", note_ids + split_ids + split2_ids)], kw="note piano key pitch"),
-        Group("Pedals and playing", ["MI_SUS", "MI_ALLOFF"] + A("MI_SOST", "MI_SOFT", "MI_LEG", "MI_PORT", "MI_MOD",
-                                                                  "SOLO_MODE", "MI_TRUE_SUS_TOG")),
+        Group("", [Special("piano", note_ids)], kw="note piano key pitch"),
+        Group("Main keys", ["MI_SUS", "SOLO_MODE", "MI_ALLOFF"], kw="pedal legato"),
+        Group("", [set_pick(), "SMARTCHORD_SET_UP", "SMARTCHORD_SET_DOWN", quick_build_pick()], alias=True, join=True),
+        Group("Octave, transpose, channel and playing style", [
+            "MI_OCTU", "MI_OCTD",
+            "MI_TRNSU", "MI_TRNSD", transpose_pick(),
+            "MI_CHU", "MI_CHD", channel_pick(),
+            "HE_VEL_CURVE_UP", "HE_VEL_CURVE_DOWN", articulation_pick(),
+        ], alias=True),
     ]
 
-    # ----------------------------------------------------------- Pitch & Feel
-    cat["pitch"] = [
-        Group("Transpose and octave", [
-            "MI_TRNSU", "MI_TRNSD", "MI_OCTU", "MI_OCTD",
-            Pick("Transpose\nTo", kind="number", code_fn=_signed("MI_TRNS_SET_"), lo=-64, hi=64, default="MI_TRNS_SET_0",
-                 desc="Sets the transpose to a number of semitones, up or down.", kw="semitone key"),
-            Pick("Octave\nTo", opts(K.KEYCODES_MIDI_OCTAVE, "Octave"),
-                 desc="Jumps straight to an octave."),
-            Pick("Key", opts(K.KEYCODES_MIDI_KEY, "Key"), desc="Transposes so that the white notes play in this key.",
-                 kw="transpose major minor"),
-        ] + have("TEMP_TRANS_PLUS12", "TEMP_TRANS_PLUS24", "TEMP_TRANS_MINUS12"), kw="pitch"),
-        Group("Note doubler", _ids(K.KEYCODES_OCTAVE_DOUBLER), kw="octave double"),
-        Group("Articulation (how hard the notes play)", have("HE_VEL_CURVE_UP", "HE_VEL_CURVE_DOWN") + [
-            Pick("Articulation", opts(K.KEYCODES_HE_VELOCITY_CURVE),
-                 desc="Chooses how key travel turns into loudness: the playing style.", kw="velocity curve playing style"),
-            "MI_EDIT_STYLES", "MI_VELOCITY_UP", "MI_VELOCITY_DOWN",
-            Pick("Fixed\nVelocity", kind="number", code_fn=_template("MI_VELOCITY_{}"), lo=0, hi=127, default="MI_VELOCITY_100",
-                 desc="Every note plays at this velocity.", kw="loudness volume"),
-            Pick("Velocity\nStep", opts(K.KEYCODES_VELOCITY_STEPSIZE, "Velocity Increment"),
-                 desc="How far Velocity up / down moves each press.", kw="increment"),
-            Pick("Dynamic\nRange", opts(K.KEYCODES_VELOCITY_SHUFFLE, "Dynamic Range"),
-                 desc="How much the velocity varies from note to note.", kw="random humanise"),
-            Pick("Velocity\nRange", kind="range",
-                 desc="The quietest and the loudest velocity the keys give.", kw="min max dynamic"),
-        ], kw="velocity loudness"),
-        Group("Bend and modulation", ["MI_BENDU", "MI_BENDD", "MI_MODSU", "MI_MODSD"]),
-        Group("Touch dial", _ids(K.KEYCODES_EXWHEEL), kw="expression wheel encoder knob"),
-        Group("Microtonal", ["MICROTONAL_TOGGLE"], kw="tuning"),
-        Group("Key split", [
+    # -------------------------------------------------------------- Key Split
+    cat["split"] = [
+        Group("Key split notes", [Special("piano", split_ids, zone="MI_SPLIT")], kw="keysplit split zone note piano"),
+        Group("Key split controls", [
             "KS_MODIFIER", "KS_QB_TOGGLE", "KS_TOGGLE", "KS_TRANSPOSE_TOGGLE", "KS_VELOCITY_TOGGLE",
             "KS_CHAN_UP", "KS_CHAN_DOWN", "MI_TRANSPOSE2_UP", "MI_TRANSPOSE2_DOWN", "MI_OCTAVE2_UP", "MI_OCTAVE2_DOWN",
             "MI_VELOCITY2_UP", "MI_VELOCITY2_DOWN",
@@ -48738,7 +48891,9 @@ def _build():
             Pick("Keysplit\nPreset", opts(K.KEYCODES_KEYSPLIT_PRESETS, "Keysplit Preset"),
                  desc="Loads a Key split / Triple split preset."),
         ], kw="keysplit split zone"),
-        Group("Triple split", [
+        Group("Triple split notes", [Special("piano", split2_ids, zone="MI_SPLIT2")],
+              kw="triplesplit split zone note piano", colour=TRIPLE_SPLIT_COLOUR),
+        Group("Triple split controls", [
             "TS_MODIFIER", "TS_QB_TOGGLE",
             "KS2_CHAN_UP", "KS2_CHAN_DOWN", "MI_TRANSPOSE3_UP", "MI_TRANSPOSE3_DOWN", "MI_OCTAVE3_UP", "MI_OCTAVE3_DOWN",
             "MI_VELOCITY3_UP", "MI_VELOCITY3_DOWN",
@@ -48751,21 +48906,55 @@ def _build():
             Pick("TS\nKey", opts(K.KEYCODES_MIDI_KEY3, "TS"), desc="Transposes the Triple split zone into this key."),
             Pick("TS\nVelocity", kind="number", code_fn=_template("MI_VELOCITY3_{}"), default="MI_VELOCITY3_100",
                  desc="Sets the velocity of the Triple split zone."),
-        ], kw="triplesplit split zone"),
+        ], kw="triplesplit split zone", colour=TRIPLE_SPLIT_COLOUR),
+    ]
+
+    # Pitch and feel: these groups sit in MIDI (see below)
+    pitch_groups = [
+        Group("Transpose and octave", [
+            "MI_TRNSU", "MI_TRNSD", "MI_OCTU", "MI_OCTD",
+            transpose_pick(),
+            Pick("Octave\nTo", opts(K.KEYCODES_MIDI_OCTAVE, "Octave"),
+                 desc="Jumps straight to an octave."),
+            Pick("Key", opts(K.KEYCODES_MIDI_KEY, "Key"), desc="Transposes so that the white notes play in this key.",
+                 kw="transpose major minor"),
+        ] + have("TEMP_TRANS_PLUS12", "TEMP_TRANS_PLUS24", "TEMP_TRANS_MINUS12"), kw="pitch"),
+        Group("Note doubler", _ids(K.KEYCODES_OCTAVE_DOUBLER), kw="octave double"),
+        Group("Articulation (how hard the notes play)", have("HE_VEL_CURVE_UP", "HE_VEL_CURVE_DOWN") + [
+            articulation_pick(),
+            "MI_EDIT_STYLES", "MI_VELOCITY_UP", "MI_VELOCITY_DOWN",
+            Pick("Fixed\nVelocity", kind="number", code_fn=_template("MI_VELOCITY_{}"), lo=0, hi=127, default="MI_VELOCITY_100",
+                 desc="Every note plays at this velocity.", kw="loudness volume"),
+            Pick("Velocity\nStep", opts(K.KEYCODES_VELOCITY_STEPSIZE, "Velocity Increment"),
+                 desc="How far Velocity up / down moves each press.", kw="increment"),
+            Pick("Dynamic\nRange", opts(K.KEYCODES_VELOCITY_SHUFFLE, "Dynamic Range"),
+                 desc="How much the velocity varies from note to note.", kw="random humanise"),
+            Pick("Velocity\nRange", kind="range",
+                 desc="The quietest and the loudest velocity the keys give.", kw="min max dynamic"),
+        ], kw="velocity loudness"),
+        Group("Bend and modulation", ["MI_BENDU", "MI_BENDD", "MI_MODSU", "MI_MODSD"]),
+        Group("Touch dial", _ids(K.KEYCODES_EXWHEEL), kw="expression wheel encoder knob"),
+        Group("Microtonal", ["MICROTONAL_TOGGLE"], kw="tuning"),
     ]
 
     # ------------------------------------------------------------------- Loop
     cat["loop"] = [
-        Group("Loops and ThruLoops", ["DM_MACRO_1", "DM_MACRO_2", "DM_MACRO_3", "DM_MACRO_4", "DM_REC5", "DM_REC6",
-                                      "DM_REC7", "DM_REC8", "DM_NEXT_LOOP_REC"]
-              + A(*(["DM_THRULOOP_{}".format(i) for i in range(1, 9)] + ["DM_NEXT_THRULOOP_REC"])),
-              kw="record looper"),
+        Group("Loops", ["DM_MACRO_1", "DM_MACRO_2", "DM_MACRO_3", "DM_MACRO_4", "DM_REC5", "DM_REC6",
+                        "DM_REC7", "DM_REC8", "DM_NEXT_LOOP_REC"], kw="record looper"),
+        Group("ThruLoop", ["DM_THRULOOP_{}".format(i) for i in range(1, 9)] + ["DM_NEXT_THRULOOP_REC"],
+              advanced=True, kw="record looper thru"),
+        Group("Generate", have("RANDOM_LOOPS") + ([
+            Pick("Random\nGenre", [(genre, "RANDOM_LOOPS_GENRE_{}".format(n + 1))
+                                   for n, genre in enumerate(K.RANDOM_LOOPS_GENRES)],
+                 desc="Loads a random backing track of one genre into the loops. Press again to stop or start it.",
+                 name_fmt="Random {}"),
+        ] if "RANDOM_LOOPS_GENRE_1" in registered else []),
+              kw="random generate backing track rhythm engine genre preset"),
         Group("One loop (pick the loop on the tile)", [
             Pick("Mute", loops("DM_MUTE_{}"), desc="Mutes and unmutes one loop."),
             Pick("Overdub", loops("DM_OVERDUB_{}"), desc="Overdubs onto one loop."),
             Pick("Show\nNotes", loops("SHOW_NOTES_LOOP_{}"),
                  desc="Shows one loop's notes on the screen and the key lights as it plays; press again to hide them."),
-            Pick("Save", loops("DM_SAVE_{}", 4), desc="Saves one loop.", kw="library store keep", advanced=True),
             Pick("Octave\nDouble", loops("DM_OCT_{}"), desc="Turns one loop's octave doubler on and off.", advanced=True),
             Pick("Speed", loops("DM_SPEED_{}"), desc="Turns one loop's speed-up on and off.", kw="faster", advanced=True),
             Pick("Slow", loops("DM_SLOW_{}"), desc="Turns one loop's slow-down on and off.", kw="slower half", advanced=True),
@@ -48775,7 +48964,7 @@ def _build():
         ], kw="looper"),
         Group("All loops", ["DM_PLAY_PAUSE", "STOP_ALL_LOOPS", "STOP_EVERYTHING", "CLEAR_LOOPS", "CLEAR_HOLD", "HIDE_NOTES"]
               + A("DM_MUTE", "DM_OVERDUB", "LOOP_BPM_DOUBLE", "DM_SPEED_ALL", "DM_SLOW_ALL", "DM_RESET_SPEED",
-                  "DM_SAVE_ALL", "DM_COPY"), kw="looper"),
+                  "DM_COPY"), kw="looper"),
         Group("Modes and modifiers", ["DM_UNSYNC", "DM_SAMPLE", "DM_EDIT_MOD", "DM_OCT_MOD", "DM_SPEED_MOD", "DM_SLOW_MOD",
                                       "MI_CC_LOOP_TOG"], advanced=True, kw="looper"),
         Group("Move within the loop", [
@@ -48784,7 +48973,8 @@ def _build():
                  desc="Jumps to a point in the loop, counted in eighths of its length.", kw="skip jump position"),
         ], advanced=True, kw="looper navigate"),
         Group("Loop articulation", [kc.code_id for kc in K.KEYCODES_HE_MACRO_CURVE
-                                    if not re.match(r"^HE_MACRO_CURVE_\d+$", kc.code_id)] + [
+                                    if not re.match(r"^HE_MACRO_CURVE_\d+$", kc.code_id)
+                                    and kc.code_id not in ("HE_VEL_CURVE_UP", "HE_VEL_CURVE_DOWN")] + [
             Pick("Loop\nArticulation", opts([kc for kc in K.KEYCODES_HE_MACRO_CURVE
                                              if re.match(r"^HE_MACRO_CURVE_\d+$", kc.code_id)], "Loop Articulation", "Loop"),
                  desc="Chooses how hard the loops play back: their playing style.", kw="velocity curve"),
@@ -48861,7 +49051,7 @@ def _build():
     chord_lists = (K.KEYCODES_MIDI_CHORD_0 + K.KEYCODES_MIDI_CHORD_1 + K.KEYCODES_MIDI_CHORD_2 + K.KEYCODES_MIDI_CHORD_3
                    + K.KEYCODES_MIDI_CHORD_4 + K.KEYCODES_MIDI_CHORD_5 + K.KEYCODES_MIDI_SCALES)
     cat["chords"] = [
-        Group("Smart Chord", ["MI_CHORD_99", "SMARTCHORD_UP", "SMARTCHORD_DOWN"], kw="smartchord"),
+        Group("Smart Chord", ["MI_CHORD_99", "SMARTCHORD_UP", "SMARTCHORD_DOWN", "SMARTCHORD_SET_UP", "SMARTCHORD_SET_DOWN"], kw="smartchord"),
         Group("Chord sets (a chord for every key)", _ids(K.KEYCODES_MIDI_SMARTCHORD_SETS)
               if hasattr(K, "KEYCODES_MIDI_SMARTCHORD_SETS") else [], kw="smartchord set"),
         Group("Chord types and scales", [Special("chordlists", _ids(chord_lists))], kw="smartchord interval scale mode"),
@@ -48890,7 +49080,7 @@ def _build():
             drum_items.append(Pick(label, options, desc=desc, kw="drumlive filter"))
     cat["drums"] = [
         Group("Drum machine", [
-            Pick("Drum\nSlot", opts(K.KEYCODES_DRUM_SLOTS, "Drum"),
+            Pick("Drum\nSlot", opts(K.KEYCODES_DRUM_SLOTS, "Drum Slot", "Drum"),
                  desc="Plays one of the drum machine's patterns.", kw="beat pattern sequencer"),
         ], kw="drums beat backing rhythm"),
         Group("Drum filter (DrumLIVE)", drum_items + drum_rest, kw="drums beat"),
@@ -48929,8 +49119,6 @@ def _build():
         ("Fretboard", [("Low", "SCREEN_FRET_LOW"), ("Med", "SCREEN_FRET_MED"), ("High", "SCREEN_FRET_HIGH")]),
         ("Tab+Fret", [("Low", "SCREEN_TABFRET_LOW"), ("Med", "SCREEN_TABFRET_MED"), ("High", "SCREEN_TABFRET_HIGH")]),
     ]
-    rgb_basic = have("RGB_TOG", "RGB_MOD", "RGB_RMOD", "RGB_VAI", "RGB_VAD")
-    rgb_adv = have("RGB_HUI", "RGB_HUD", "RGB_SAI", "RGB_SAD", "RGB_SPI", "RGB_SPD")
     cat["screen"] = [
         Group("Screen", [
             "OLED_1", "SCREEN_STYLE_PREV",
@@ -48939,28 +49127,22 @@ def _build():
                  kw="display lcd keyboard piano roll stave grid tab fretboard guitar"),
             "VIZ_TOGGLE", "VIZ_NEXT", "VIZ_PREV",
         ], kw="display lcd screen"),
-        Group("Lights", rgb_basic + A(*rgb_adv)
-              + [Pick("Light\nEffect", opts(K.KEYCODES_RGB_KC_CUSTOM, "RGB"), desc="Switches the key lights to one effect.",
-                      kw="rgb animation mode"),
-                 Pick("Light\nColour", opts(K.KEYCODES_RGB_KC_COLOR, "RGB"), desc="Switches the key lights to one colour.",
-                      kw="rgb color")],
-              kw="rgb lighting led backlight colour color"),
-        Group("Guide lights", ["OLED_2", "SMARTCHORDCOLOR_TOGGLE", "COLORBLIND_TOGGLE"], kw="rgb smartchord colour color"),
-        Group("Lighting for each layer", [
-            "RGB_LAYERSAVE", "RGB_LAYER_CUSTOM",
-            Pick("Record\nLights", [("Layer {}".format(i + 1), "RGB_LAYERRECORD{}".format(i)) for i in range(12)],
-                 desc="Saves the lighting that is showing now as one layer's lighting."),
-        ], advanced=True, kw="rgb layer"),
+        Group("Lighting", have("RGB_TOG", "RGB_MOD", "RGB_RMOD")
+              + [Pick("Lighting\nEffect", opts(K.KEYCODES_RGB_KC_CUSTOM, "RGB"),
+                      desc="Switches the key lighting to one effect.", kw="rgb animation mode"),
+                 Pick("Lighting\nColour", opts(K.KEYCODES_RGB_KC_COLOR, "RGB"),
+                      desc="Switches the key lighting to one colour.", kw="rgb color")],
+              kw="rgb lighting led backlight colour color lights"),
+        Group("Helpers", have("RGB_VAI", "RGB_VAD") + A(*have("RGB_HUI", "RGB_HUD", "RGB_SAI", "RGB_SAD", "RGB_SPI",
+                                                              "RGB_SPD")),
+              kw="rgb lighting brightness hue saturation speed lights"),
+        Group("Guide lights", ["OLED_2", "SMARTCHORDCOLOR_TOGGLE"], kw="rgb smartchord colour color"),
     ]
 
     # ------------------------------------------------------------ Quick Build
     cat["quick"] = [
         Group("Quick Build keys", [
-            Pick("Quick\nBuild", kind="number", code_fn=_template("QB_MASTER_{}"), lo=1, hi=100, default="QB_MASTER_1",
-                 desc="A Quick Build key: set up on the keyboard as an arpeggio, sequence, delay, chord, loop, backing "
-                      "track and more. Each of the 100 keeps its own set-up.",
-                 kw="quickbuild qb backing track rhythm arpeggio sequence delay chord"),
-            "RESET_QUICKBUILDS",
+            quick_build_pick(),
         ], kw="quickbuild"),
     ]
 
@@ -48983,7 +49165,7 @@ def _build():
     cat["midi"] = [
         Group("Channel", [
             "MI_CHU", "MI_CHD",
-            Pick("Channel", opts(K.KEYCODES_MIDI_CHANNEL, "Channel"), desc="Moves the keyboard to a MIDI channel."),
+            channel_pick(),
             Pick("Temporary\nChannel", opts(K.KEYCODES_MIDI_CHANNEL_OS, "Temporary Channel", "Temporary"),
                  desc="The next note plays on this MIDI channel, then the keyboard goes back.", kw="one shot"),
             Pick("Hold\nChannel", opts(K.KEYCODES_MIDI_CHANNEL_HOLD, "Hold Channel", "Hold"),
@@ -49015,6 +49197,7 @@ def _build():
             Pick("Bank\nMSB", kind="number", code_fn=_template("MI_BANK_MSB_{}"), desc="Sends bank select, coarse (MSB)."),
             Pick("Bank\nLSB", kind="number", code_fn=_template("MI_BANK_LSB_{}"), desc="Sends bank select, fine (LSB)."),
         ], kw="midi program bank patch"),
+    ] + pitch_groups + [
         Group("In, out and overrides", [kc.code_id for kc in K.KEYCODES_MIDI_INOUT
                                         if kc.code_id not in ("MI_CC_LOOP_TOG", "MI_TRUE_SUS_TOG", "MIDI_CLOCK_SRC_TOG")],
               kw="midi routing in out usb hardware override clock"),
@@ -49046,57 +49229,69 @@ def _build():
         cat["computer"].append(Group("More keys", leftover, advanced=True))
     cat["computer"] += [
         Group("Other languages", _ids(K.KEYCODES_ISO), advanced=True, kw="iso jis international language"),
-        Group("Game controller", [Special("gamepad", _ids(K.KEYCODES_GAMING))], advanced=True,
-              kw="gamepad joystick xbox controller gaming"),
-        Group("Music software (DAW) shortcuts", _ids(K.KEYCODES_DAW), advanced=True,
-              kw="daw ableton logic fl studio cubase reaper shortcut"),
+        Group("One-shot modifiers", _ids(K.KEYCODES_MODIFIERS), advanced=True, kw="osm shift ctrl alt modifier one shot"),
+    ]
+
+    # ---------------------------------------------------- DAW Control, Gaming
+    cat["daw"] = [
+        Group("Music software (DAW) shortcuts", _ids(K.KEYCODES_DAW),
+              kw="daw ableton logic fl studio cubase reaper shortcut music software"),
+    ]
+    cat["gaming"] = [
+        Group("Game controller", [Special("gamepad", _ids(K.KEYCODES_GAMING))],
+              kw="gamepad joystick xbox controller gaming game"),
     ]
 
     # ---------------------------------------------------------- Layers & Keys
     def layer_set(keycodes):
-        return [("Layer {}".format(i + 1), kc.code_id) for i, kc in enumerate(keycodes)]
+        return [(_layer_name(i), kc.code_id) for i, kc in enumerate(keycodes)]
 
     layer_modes = []
-    for text, name in (("Hold", "KEYCODES_LAYERS_MO"), ("Switch", "KEYCODES_LAYERS_DF"),
-                       ("Toggle", "KEYCODES_LAYERS_TG"), ("One-shot", "KEYCODES_LAYERS_OSL"),
-                       ("Tap-toggle", "KEYCODES_LAYERS_TT"), ("Go to", "KEYCODES_LAYERS_TO")):
+    for text, name in (("Swap", "KEYCODES_LAYERS_DF"), ("Hold", "KEYCODES_LAYERS_MO"),
+                       ("Toggle", "KEYCODES_LAYERS_TG"), ("One-shot", "KEYCODES_LAYERS_OSL")):
         keycodes = getattr(K, name, [])
         if keycodes:
             layer_modes.append((text, layer_set(keycodes)))
     in_modes = {code for _t, sub in layer_modes for _s, code in sub}
-    layer_items = ["KC_NO", "KC_TRNS"]
+    layer_items = []
     if layer_modes:
         layer_items.append(Pick("Layer", layer_modes,
-                                desc="Goes to another layer. Hold: only while the key is held. Switch: until you "
-                                     "switch again. One-shot: for the next key press only.",
-                                kw="layer hold switch default one shot momentary toggle mo df osl tg"))
-    layer_items += [kc.code_id for kc in K.KEYCODES_LAYERS if kc.code_id not in in_modes]
-    own = []
-    if K.KEYCODES_MACRO:
-        own.append(Pick("Macro", [(_macro_name(kc.code_id), kc.code_id) for kc in K.KEYCODES_MACRO],
-                        desc="Plays one of your macros (made on the Macros page).", kw="macros"))
-    own += [kc.code_id for kc in getattr(K, "KEYCODES_MACRO_BASE", [])]
-    if getattr(K, "KEYCODES_TOGGLE", None):
-        own.append(Pick("Toggle", opts(K.KEYCODES_TOGGLE, "Toggle"),
-                        desc="One of your toggle keys (made on the Toggle page): press to hold a key down, press "
-                             "again to let it go.", kw="toggles latch"))
-    if K.KEYCODES_TAP_DANCE:
-        own.append(Pick("Tap /\nHold", opts(K.KEYCODES_TAP_DANCE, "Tap/ Hold", "Tap Dance"),
-                        desc="One of your Tap/Hold keys (made on the Tap/Hold page): one thing on a tap, another "
-                             "when held.", kw="tap dance taphold"))
-    if getattr(K, "KEYCODES_DKS", None):
-        own.append(Pick("Dynamic\nKeystroke", opts(K.KEYCODES_DKS, "Dynamic Keystroke", "DKS"),
-                        desc="One of your Dynamic Keystroke keys (made on the Dynamic Keystroke page): different keys "
-                             "at different depths of one press.", kw="dks"))
-    own += _ids(getattr(K, "KEYCODES_TOGGLE_ACTIONS", []))
-    cat["computer"] += [
-        Group("One-shot modifiers", _ids(K.KEYCODES_MODIFIERS), advanced=True, kw="osm shift ctrl alt modifier one shot"),
-        Group("With another key inside (choose this, then the key)", _ids(K.KEYCODES_KC) + _ids(K.KEYCODES_LAYERS_LT),
-              advanced=True, kw="modifier shift ctrl alt combination layer tap mod tap"),
-    ]
+                                desc="Goes to another layer. Swap: until you swap again. Hold: only while the key "
+                                     "is held. Toggle: on, then off again. One-shot: for the next key press only.",
+                                kw="layer swap switch hold default one shot momentary toggle mo df osl tg"))
+    shortcut_keys = have("FN_MO13", "FN_MO23")
+    layer_items += [kc.code_id for kc in K.KEYCODES_LAYERS if kc.code_id not in in_modes
+                    and kc.code_id not in shortcut_keys]
     cat["layers"] = [
-        Group("Layers and empty keys", layer_items, kw="layer"),
-        Group("Your own keys", own, advanced=True, kw="macro toggle tap hold dynamic keystroke"),
+        Group("Layers", layer_items, kw="layer"),
+    ]
+
+    # ------------------------------------------------------------ Custom Keys
+    # (the keys made on the Custom Keys page: macros, toggles, tap/hold, key shortcuts,
+    # Dynamic Keystroke)
+    main, helpers = [], []
+    if K.KEYCODES_MACRO:
+        main.append(Pick("Macro", [(_macro_name(kc.code_id), kc.code_id) for kc in K.KEYCODES_MACRO],
+                         desc="Plays one of your macros (made on the Custom Keys page, under Macros).", kw="macros"))
+    if getattr(K, "KEYCODES_TOGGLE", None):
+        main.append(Pick("Toggle", opts(K.KEYCODES_TOGGLE, "Toggle"),
+                         desc="One of your toggle keys (made on the Custom Keys page, under Toggle): press to "
+                              "hold a key down, press again to let it go.", kw="toggles latch"))
+    if K.KEYCODES_TAP_DANCE:
+        main.append(Pick("Tap /\nHold", opts(K.KEYCODES_TAP_DANCE, "Tap/ Hold", "Tap Dance"),
+                         desc="One of your Tap/Hold keys (made on the Custom Keys page, under Tap/Hold): one thing "
+                              "on a tap, another when held.", kw="tap dance taphold"))
+    main += shortcut_keys
+    if getattr(K, "KEYCODES_DKS", None):
+        main.append(Pick("Dynamic\nKeystroke", opts(K.KEYCODES_DKS, "Dynamic Keystroke", "DKS"),
+                         desc="One of your Dynamic Keystroke keys (made on the Custom Keys page, under Dynamic "
+                              "Keystroke): different keys at different depths of one press.", kw="dks"))
+    helpers += [kc.code_id for kc in getattr(K, "KEYCODES_MACRO_BASE", [])]
+    helpers += _ids(getattr(K, "KEYCODES_TOGGLE_ACTIONS", []))
+    cat["custom"] = [
+        Group("Custom keys", main, kw="macro toggle latch tap hold tap dance key shortcut combo fn dynamic keystroke "
+                                      "dks custom"),
+        Group("Helpers", helpers, kw="macro toggle custom reset"),
     ]
 
     # Anything supported that no group above names goes under "More" in the nearest family,
@@ -49111,8 +49306,7 @@ def _build():
                     placed.update(item.codes())
                 else:
                     placed.add(item)
-    from keycodes.keycodes import unsupported_ids
-    skip = unsupported_ids() | HIDDEN_IDS
+    skip = hidden_ids()
     live_td = {kc.code_id for kc in K.KEYCODES_TAP_DANCE}
     more = {}
     for kc in K.KEYCODES:
@@ -49137,7 +49331,8 @@ def _build():
                 if isinstance(item, (Pick, Special)):
                     item.family, item.group = family, group.heading
                     item.advanced = item.advanced or advanced
-                elif item not in registered:
+                    item.colour = group.colour
+                elif item not in registered or item in skip:
                     continue
                 elif advanced:
                     group.advanced_ids.add(item)
@@ -49152,8 +49347,11 @@ def _guess_family(code_id):
     rules = (
         (("KC_", "LSFT", "LCTL", "LALT", "LGUI", "RSFT", "RCTL", "RALT", "RGUI", "C_S", "LCA", "MEH", "HYPR", "ALL_T",
           "SGUI", "LCAG", "RCAG", "LCG", "RCG", "LSA", "SFT_", "CTL_", "ALT_", "GUI_", "C_S_T", "MEH_T", "LCAG_T",
-          "RCAG_T", "SGUI_T", "LCA_T", "LSA_T", "LCG_T", "RCG_T", "RESET", "QK_", "XB_", "DAW_", "GAMING"), "computer"),
-        (("DM_", "HE_MACRO", "SHOW_NOTES", "LOOP_"), "loop"),
+          "RCAG_T", "SGUI_T", "LCA_T", "LSA_T", "LCG_T", "RCG_T", "RESET", "QK_"), "computer"),
+        (("DAW_",), "daw"),
+        (("XB_", "XBOX", "GAMING", "DPAD", "LS_", "RS_"), "gaming"),
+        (("KS", "TS_", "MI_SPLIT", "KEYSPLIT"), "split"),
+        (("DM_", "HE_MACRO", "SHOW_NOTES", "LOOP_", "RANDOM_LOOPS"), "loop"),
         (("SEQ_", "STEP_"), "sequence"),
         (("ARP_",), "arp"),
         (("DRUM", "PROG_", "CPROG", "RHYTHM"), "drums"),
@@ -49162,8 +49360,9 @@ def _guess_family(code_id):
         (("QB_",), "quick"),
         (("MI_CH", "MI_CC", "MI_PROG", "MI_BANK", "MIDI_", "MI_MULTI", "MULTI"), "midi"),
         (("MI_CHORD", "SMARTCHORD", "MI_INV", "MI_SC"), "chords"),
-        (("MI_", "HE_", "KS", "TS_", "OCT_", "TEMP_", "EXWHEEL", "MICRO"), "pitch"),
-        (("MO(", "DF(", "TG(", "TT(", "OSL(", "TO(", "LT", "FN_", "TD(", "M", "TGL", "DKS", "OSM"), "layers"),
+        (("MI_", "HE_", "OCT_", "TEMP_", "EXWHEEL", "MICRO"), "midi"),
+        (("FN_", "TD(", "TGL", "DKS", "DYN_", "TOGGLE_"), "custom"),
+        (("MO(", "DF(", "TG(", "TT(", "OSL(", "TO(", "LT", "OSM"), "layers"),
     )
     for prefixes, family in rules:
         if c.startswith(prefixes):
@@ -49172,9 +49371,9 @@ def _guess_family(code_id):
 
 
 def _macro_name(code_id):
-    """ "Macro 1" for M0: the Macros page counts from 1."""
+    """ "Macro 0" for M0: the key's own label and the Macros page ("M0") count from 0."""
     try:
-        return "Macro {}".format(int(code_id[1:]) + 1)
+        return "Macro {}".format(int(code_id[1:]))
     except ValueError:
         return code_id
 
@@ -49192,28 +49391,38 @@ class _Index:
         self.pick = {}          # code_id -> Pick (menu and number kinds)
         self.picks = []         # every Pick
         self.tiles = []         # code_ids shown as their own tile or in a picture, in catalog order
-        for family, groups in catalog().items():
-            family_adv = not FAMILY_BASIC[family]
-            for group in groups:
-                for item in group.items:
-                    if isinstance(item, Pick):
-                        self.picks.append(item)
-                        adv = family_adv or group.advanced or item.advanced
-                        for code in item.codes():
-                            self._add(code, family, group, adv)
-                            self.pick.setdefault(code, item)
-                    elif isinstance(item, Special):
-                        adv = family_adv or group.advanced or item.advanced
-                        for code in item.codes():
-                            first = code not in self.family
-                            self._add(code, family, group, adv)
+        self.colour = {}        # code_id -> (light, dark) for keys whose group has its own colour
+        # Groups that show keys a second time (alias) come last, so a key's family is its own.
+        for alias in (False, True):
+            for family, groups in catalog().items():
+                family_adv = not FAMILY_BASIC[family]
+                for group in groups:
+                    if group.alias != alias:
+                        continue
+                    for item in group.items:
+                        if isinstance(item, Pick):
+                            adv = family_adv or group.advanced or item.advanced
+                            if alias:
+                                # the tile wears its own family's colour, and search finds the other one
+                                item.shown_in = family
+                                item.family = self.family.get(item.default_code(), family)
+                            else:
+                                self.picks.append(item)
+                            for code in item.codes():
+                                self._add(code, family, group, adv)
+                                self.pick.setdefault(code, item)
+                        elif isinstance(item, Special):
+                            adv = family_adv or group.advanced or item.advanced
+                            for code in item.codes():
+                                first = code not in self.family
+                                self._add(code, family, group, adv)
+                                if first:
+                                    self.tiles.append(code)
+                        else:
+                            first = item not in self.family
+                            self._add(item, family, group, family_adv or group.advanced or item in group.advanced_ids)
                             if first:
-                                self.tiles.append(code)
-                    else:
-                        first = item not in self.family
-                        self._add(item, family, group, family_adv or group.advanced or item in group.advanced_ids)
-                        if first:
-                            self.tiles.append(item)
+                                self.tiles.append(item)
 
     def _add(self, code, family, group, advanced):
         if code in self.family:
@@ -49221,6 +49430,8 @@ class _Index:
                 self.advanced.discard(code)     # shown in Basic somewhere: a Basic key
             return
         self.family[code] = family
+        if group.colour:
+            self.colour[code] = group.colour
         self.group[code] = group.heading
         self.kw[code] = group.kw
         if advanced:
@@ -49252,17 +49463,63 @@ def family_of(code_id):
     if _CC_RE.match(code_id):
         return "midi"
     if _RANGE_RE.match(code_id):
-        return "pitch"
+        return "midi"
     if "(" in code_id:
         outer = code_id[:code_id.find("(")]
-        if outer in ("MO", "DF", "OSL", "TG", "TT", "TO", "TD") or outer.startswith("LT"):
+        if outer == "TD":
+            return "custom"
+        if outer in ("MO", "DF", "OSL", "TG", "TT", "TO") or outer.startswith("LT"):
             return "layers"
         return "computer"
     if code_id.startswith("KC_"):
         return "computer"
     if re.match(r"^M\d+$", code_id):
-        return "layers"
+        return "custom"
     return ""
+
+
+def colour_of(code_id, dark=False):
+    """The colour of a key's bar as "#rrggbb": its family's, or its group's own (Triple split)."""
+    if not code_id or not isinstance(code_id, str):
+        return ""
+    own = index().colour.get(code_id)
+    if own:
+        return own[1] if dark else own[0]
+    return family_colour(family_of(code_id), dark)
+
+
+_EDITORS = (
+    (r"^M(\d+)$", "macro", 0), (r"^TGL_(\d+)$", "toggle", 0), (r"^TD\((\d+)\)$", "taphold", 0),
+    (r"^DKS_(\d+)$", "dks", 0), (r"^QB_MASTER_(\d+)$", "quickbuild", 1), (r"^KEYSPLIT_PRESET_(\d+)$", "keysplit", 1),
+)
+
+
+def editor_of(code_id):
+    """(kind, slot) when the key is one the app has an editor for, else None. Kinds: macro,
+    toggle, taphold, dks, shortcut, quickbuild, arp, seq, delay, scset (SmartChord set),
+    drum (drum machine slot), keysplit (Key split preset). `slot` counts from 0."""
+    if not code_id or not isinstance(code_id, str):
+        return None
+    for pattern, kind, first in _EDITORS:
+        m = re.match(pattern, code_id)
+        if m:
+            return kind, int(m.group(1)) - first
+    if code_id in ("FN_MO13", "FN_MO23"):
+        return "shortcut", 0
+    m = re.match(r"^(ARP_PRESET|SEQ_PRESET|DELAY|MI_CHORD)_(\d+)$", code_id)
+    if m:
+        family, n = m.group(1), int(m.group(2))
+        if family == "ARP_PRESET" and 119 <= n <= 158:
+            return "arp", n - 119
+        if family == "SEQ_PRESET" and 48 <= n <= 87:
+            return "seq", n - 48
+        if family == "SEQ_PRESET" and n < 20:
+            return "drum", n
+        if family == "DELAY" and 49 <= n <= 98:
+            return "delay", n - 49
+        if family == "MI_CHORD" and 78 <= n <= 97:
+            return "scset", n - 78
+    return None
 
 
 def pick_of(code_id):
@@ -49286,11 +49543,17 @@ def is_advanced(code_id):
 
 
 def hidden_ids():
-    from keycodes.keycodes import unsupported_ids
-    return unsupported_ids() | HIDDEN_IDS
+    """Every id the picker and search leave out: legacy ids, keys the firmware does not
+    handle, keys hidden by choice and keys that take another key inside."""
+    global _hidden
+    if _hidden is None:
+        from keycodes.keycodes import unsupported_ids
+        _hidden = set(unsupported_ids()) | HIDDEN_IDS | chosen_hidden_ids() | masked_ids()
+    return _hidden
 
 
 def _custom(code_id):
+    """The key's label when the user named its slot (wrapped for a tile), or None."""
     try:
         from util import KeycodeDisplay
         return KeycodeDisplay.get_custom_name_label(code_id)
@@ -49298,14 +49561,43 @@ def _custom(code_id):
         return None
 
 
+def custom_name(code_id):
+    """The name the user gave this key's slot (a macro, a toggle, a user arpeggio, sequence
+    or delay), on one line, or None. The names are kept by protocol/feature_names.py."""
+    try:
+        from util import KeycodeDisplay
+        return KeycodeDisplay.get_custom_name(code_id)
+    except Exception:
+        return None
+
+
+def _layer_name(index):
+    """ "Layer 2", or "Layer 2 (DRUMS)" when the user named that layer."""
+    text = "Layer {}".format(index + 1)
+    try:
+        from protocol.feature_names import get_feature_name_manager, FEATURE_LAYER
+        mgr = get_feature_name_manager()
+        if mgr.has_custom_name(FEATURE_LAYER, index):
+            return "{} ({})".format(text, mgr.get_name(FEATURE_LAYER, index))
+    except Exception:
+        pass
+    return text
+
+
 def name_of(code_id):
     """The key's name in plain words, on one line."""
     from keycodes.keycodes import Keycode
     if not code_id:
         return ""
-    custom = _custom(code_id)
+    custom = custom_name(code_id)
     if custom:
-        return _flat(custom)
+        return "{} ({})".format(custom, _plain_name(code_id))
+    return _plain_name(code_id)
+
+
+def _plain_name(code_id):
+    """name_of without the user's own name for the slot."""
+    from keycodes.keycodes import Keycode
     if code_id in NAMES:
         return NAMES[code_id]
     if re.match(r"^M\d+$", code_id):
@@ -49319,6 +49611,8 @@ def name_of(code_id):
     if pick is not None:
         chip = pick.chip_text(code_id) or ""
         name = pick.name
+        if pick.name_fmt:
+            return pick.name_fmt.format(chip)
         # "Mute" + "Loop 3" -> "Mute Loop 3"; "Layer" + "Hold Layer 2" -> "Hold Layer 2";
         # "CC On/Off" + "CC 7" -> "CC 7 On/Off"
         if pick.kind == "cc" or name.lower() in chip.lower():
@@ -49429,7 +49723,7 @@ def search(text, keycode_filter=None, basic=False, limit=60):
     hidden = hidden_ids()
     numbers = [int(w) for w in words if _NUM.match(w)]
     plain = [w for w in words if not _NUM.match(w)]
-    results = []            # (rank, order, code_id, pick)
+    results = []            # (rank, words of the name beyond the ones asked for, order, code_id, pick)
     order = 0
 
     def allowed(code_id):
@@ -49471,6 +49765,10 @@ def search(text, keycode_filter=None, basic=False, limit=60):
             return 5
         return None
 
+    def extra(rank, name):
+        """Among names that hold every word asked for, the shortest is the closest match."""
+        return max(0, len(name.split()) - len(words)) if rank <= 1 else 0
+
     for code_id in idx.tiles:
         order += 1
         if (basic and code_id in idx.advanced) or not allowed(code_id):
@@ -49480,12 +49778,15 @@ def search(text, keycode_filter=None, basic=False, limit=60):
                          idx.group.get(code_id, ""), FAMILY_NAMES.get(idx.family.get(code_id, ""), "")))
         rank = rank_of(name, more, code_id)
         if rank is not None:
-            results.append((rank, order, code_id, None))
+            results.append((rank, extra(rank, name), order, code_id, None))
 
     for pick in idx.picks:
         order += 1
         groups = [g for g in catalog().get(pick.family, []) if g.heading == pick.group]
-        adv = (not FAMILY_BASIC.get(pick.family, True)) or pick.advanced or any(g.advanced for g in groups)
+        if pick.kind in ("menu", "number"):
+            adv = pick.default_code() in idx.advanced      # (shown in a Basic family too: a Basic key)
+        else:
+            adv = (not FAMILY_BASIC.get(pick.family, True)) or pick.advanced or any(g.advanced for g in groups)
         if basic and adv:
             continue
         more = " ".join((pick.desc, pick.kw, pick.group, FAMILY_NAMES.get(pick.family, ""),
@@ -49495,10 +49796,14 @@ def search(text, keycode_filter=None, basic=False, limit=60):
             for chip, code in pick.flat_options():
                 if not allowed(code):
                     continue
-                name = chip if pick.name.lower() in chip.lower() else "{} {}".format(pick.name, chip)
+                if pick.name_fmt:
+                    name = pick.name_fmt.format(chip)
+                else:
+                    name = chip if pick.name.lower() in chip.lower() else "{} {}".format(pick.name, chip)
+                name = pick.shown(name, code)
                 rank = rank_of(name, more, code)
                 if rank is not None and (best is None or rank < best[0]):
-                    best = (rank, code)
+                    best = (rank, code, name)
                     if rank == 0:
                         break
         else:
@@ -49518,12 +49823,12 @@ def search(text, keycode_filter=None, basic=False, limit=60):
                 if code and allowed(code):
                     tokens = set(re.split(r"[^a-z0-9]+", (pick.name + " " + pick.unit).lower()))
                     in_name = all(w in tokens or _SYNONYMS.get(w, "") in tokens for w in plain)
-                    best = (1 if in_name else 4, code)
+                    best = (1 if in_name else 4, code, "{} {}".format(pick.name, " ".join(str(n) for n in numbers)))
         if best is not None:
-            results.append((best[0], order, best[1], pick))
+            results.append((best[0], extra(best[0], best[2]), order, best[1], pick))
 
-    results.sort(key=lambda r: (r[0], r[1]))
-    return [(code, pick) for _rank, _order, code, pick in results[:limit]]
+    results.sort(key=lambda r: (r[0], r[1], r[2]))
+    return [(code, pick) for _rank, _extra, _order, code, pick in results[:limit]]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -49532,8 +49837,8 @@ def search(text, keycode_filter=None, basic=False, limit=60):
 
 def audit():
     """Returns (unreachable, unknown, hidden, swept): supported code_ids the picker does not
-    reach; code_ids the picker names that are not registered keys; the ids hidden on purpose;
-    and the ids only the catch-all "More" groups reach."""
+    reach; code_ids the picker names that are not registered keys; the ids hidden on purpose
+    as {reason: [ids]}; and the ids only the catch-all "More" groups reach."""
     import keycodes.keycodes as K
     from keycodes.keycodes import Keycode
     invalidate()
@@ -49554,7 +49859,11 @@ def audit():
     unreachable = [c for c in universe if c not in reached and not _CC_RE.match(c) and not _RANGE_RE.match(c)]
     known_ids = set(Keycode.code_id_to_keycode)
     unknown = sorted(c for c in reached if c not in known_ids)
-    deliberately = sorted(HIDDEN_IDS)
+    deliberately = {
+        "the firmware does not handle them": sorted(HIDDEN_IDS),
+        "by choice": sorted(c for c in chosen_hidden_ids() if c in known_ids),
+        "they take another key inside": [kc.code_id for kc in list(K.KEYCODES_KC) + list(K.KEYCODES_LAYERS_LT)],
+    }
     swept = {}
     for family, groups in catalog().items():
         for group in groups:
@@ -49571,7 +49880,8 @@ if __name__ == "__main__":
     print("Ids in the picker that are not registered keys: {}".format(len(unknown)))
     for code in unknown:
         print("   ", code)
-    print("Hidden on purpose (the firmware does not handle them): {}".format(", ".join(deliberately) or "none"))
+    for reason, ids in deliberately.items():
+        print("Hidden on purpose, {} ({}): {}".format(reason, len(ids), ", ".join(ids) or "none"))
     for family, ids in swept.items():
         print("Only under 'More' in {} ({}): {}".format(family, len(ids), " ".join(str(i) for i in ids)))
     print("Families: {}   tiles: {}   picker tiles: {}".format(len(catalog()), len(index().tiles), len(index().picks)))
@@ -50258,18 +50568,18 @@ KEYCODES_LAYERS_MO = [
 
 
 KEYCODES_LAYERS_DF = [
-    K("DF(0)", "Default\nLayer\n1", "Set to default (active)\nLayer)"),
-    K("DF(1)", "Default\nLayer\n2", "Set to default (active)\nLayer)"),
-    K("DF(2)", "Default\nLayer\n3", "Set to default (active)\nLayer)"),
-    K("DF(3)", "Default\nLayer\n4", "Set to default (active)\nLayer)"),
-    K("DF(4)", "Default\nLayer\n5", "Set to default (active)\nLayer)"),
-    K("DF(5)", "Default\nLayer\n6", "Set to default (active)\nLayer)"),
-    K("DF(6)", "Default\nLayer\n7", "Set to default (active)\nLayer)"),
-    K("DF(7)", "Default\nLayer\n8", "Set to default (active)\nLayer)"),
-    K("DF(8)", "Default\nLayer\n9", "Set to default (active)\nLayer)"),
-    K("DF(9)", "Default\nLayer\n10", "Set to default (active)\nLayer)"),
-    K("DF(10)", "Default\nLayer\n11", "Set to default (active)\nLayer)"),
-    K("DF(11)", "Default\nLayer\n12", "Set to default (active)\nLayer)"),
+    K("DF(0)", "Swap\nLayer\n1", "Swaps to layer 1, until you swap again"),
+    K("DF(1)", "Swap\nLayer\n2", "Swaps to layer 2, until you swap again"),
+    K("DF(2)", "Swap\nLayer\n3", "Swaps to layer 3, until you swap again"),
+    K("DF(3)", "Swap\nLayer\n4", "Swaps to layer 4, until you swap again"),
+    K("DF(4)", "Swap\nLayer\n5", "Swaps to layer 5, until you swap again"),
+    K("DF(5)", "Swap\nLayer\n6", "Swaps to layer 6, until you swap again"),
+    K("DF(6)", "Swap\nLayer\n7", "Swaps to layer 7, until you swap again"),
+    K("DF(7)", "Swap\nLayer\n8", "Swaps to layer 8, until you swap again"),
+    K("DF(8)", "Swap\nLayer\n9", "Swaps to layer 9, until you swap again"),
+    K("DF(9)", "Swap\nLayer\n10", "Swaps to layer 10, until you swap again"),
+    K("DF(10)", "Swap\nLayer\n11", "Swaps to layer 11, until you swap again"),
+    K("DF(11)", "Swap\nLayer\n12", "Swaps to layer 12, until you swap again"),
 ]
 
 KEYCODES_LAYERS_TG = [
@@ -50510,17 +50820,17 @@ KEYCODES_QUANTUM = [
 ]
 
 KEYCODES_BACKLIGHT = [
-    K("RGB_TOG", "RGB\nToggle", "Toggle RGB lighting on or off"),
-    K("RGB_MOD", "RGB\nMode +", "Next RGB mode"),
-    K("RGB_RMOD", "RGB\nMode -", "Previous RGB mode"),
+    K("RGB_TOG", "Lighting\nToggle", "Turns the key lighting on and off"),
+    K("RGB_MOD", "Lighting\nMode +", "Next lighting effect"),
+    K("RGB_RMOD", "Lighting\nMode -", "Previous lighting effect"),
     K("RGB_HUI", "Hue\n+", "Increase hue"),
     K("RGB_HUD", "Hue\n-", "Decrease hue"),
     K("RGB_SAI", "Sat\n+", "Increase saturation"),
     K("RGB_SAD", "Sat\n-", "Decrease saturation"),
-    K("RGB_VAI", "Bright\n+", "Increase value"),
-    K("RGB_VAD", "Bright\n-", "Decrease value"),
-    K("RGB_SPI", "Speed\n+", "Increase RGB effect speed"),
-    K("RGB_SPD", "Speed\n-", "Decrease RGB effect speed"),
+    K("RGB_VAI", "Bright\n+", "Makes the lighting brighter"),
+    K("RGB_VAD", "Bright\n-", "Makes the lighting dimmer"),
+    K("RGB_SPI", "Speed\n+", "Makes the lighting effect faster"),
+    K("RGB_SPD", "Speed\n-", "Makes the lighting effect slower"),
 ]
 
 KEYCODES_MEDIA = [
@@ -51763,7 +52073,7 @@ KEYCODES_MIDI_SMARTCHORDBUTTONS = [
     K("OLED_2", "Guide\nLights\nMode", "Steps through the Guide Lights modes: All On, All Off, SmartChord Off and the two guitar layouts"),
     K("OLED_1", "Screen\nStyle\nNext", "Steps the screen style: Keyboard 1-3, Piano Roll, Stave, Grid, the guitar styles (Tab, Fretboard, Tab+Fret), Visualiser"),
     # K("OLED_3", "SmartChord\nPiano\nModes", "Momentarily turn on layer when pressed"),
-    K("SOLO_MODE", "Solo\nMode", "Toggle solo mode (monophonic - one note at a time)"),
+    K("SOLO_MODE", "Legato\nToggle", "Turns legato on and off: one note at a time, each new note taking over from the last"),
 
 ]
 
@@ -51969,122 +52279,122 @@ KEYCODES_MIDI_INVERSION = [
 ]
 
 KEYCODES_RGB_KC_CUSTOM = [
-    K("RGB_KC_1", "None", "RGB Mode: None"),
-    K("RGB_KC_2", "Solid\nColor", "RGB Mode: Solid Color"),
-    K("RGB_KC_3", "Alphas\nMods", "RGB Mode: Alphas Mods"),
-    K("RGB_KC_4", "Gradient\nUp Down", "RGB Mode: Gradient Up Down"),
-    K("RGB_KC_5", "Gradient\nLeft Right", "RGB Mode: Gradient Left Right"),
-    K("RGB_KC_6", "Breathing", "RGB Mode: Breathing"),
-    K("RGB_KC_7", "Band SAT", "RGB Mode: Band Saturation"),
-    K("RGB_KC_8", "Band VAL", "RGB Mode: Band Brightness"),
-    K("RGB_KC_9", "Band\nPinwheel SAT", "RGB Mode: Band Pinwheel Saturation"),
-    K("RGB_KC_10", "Band\nPinwheel VAL", "RGB Mode: Band Pinwheel Brightness"),
-    K("RGB_KC_11", "Band\nSpiral SAT", "RGB Mode: Band Spiral Saturation"),
-    K("RGB_KC_12", "Band\nSpiral VAL", "RGB Mode: Band Spiral Brightness"),
-    K("RGB_KC_13", "Cycle\nAll", "RGB Mode: Cycle All"),
-    K("RGB_KC_14", "Cycle\nLeft Right", "RGB Mode: Cycle Left Right"),
-    K("RGB_KC_15", "Cycle\nUp Down", "RGB Mode: Cycle Up Down"),
-    K("RGB_KC_16", "Cycle\nOut In", "RGB Mode: Cycle Out In"),
-    K("RGB_KC_17", "Cycle\nOut In Dual", "RGB Mode: Cycle Out In Dual"),
-    K("RGB_KC_18", "Rainbow\nMoving\nChevron", "RGB Mode: Rainbow Moving Chevron"),
-    K("RGB_KC_19", "Cycle\nPinwheel", "RGB Mode: Cycle Pinwheel"),
-    K("RGB_KC_20", "Cycle\nSpiral", "RGB Mode: Cycle Spiral"),
-    K("RGB_KC_21", "Dual\nBeacon", "RGB Mode: Dual Beacon"),
-    K("RGB_KC_22", "Rainbow\nBeacon", "RGB Mode: Rainbow Beacon"),
-    K("RGB_KC_23", "Rainbow\nPinwheels", "RGB Mode: Rainbow Pinwheels"),
-    K("RGB_KC_24", "Raindrops", "RGB Mode: Raindrops"),
-    K("RGB_KC_25", "Jellybean\nRaindrops", "RGB Mode: Jellybean Raindrops"),
-    K("RGB_KC_26", "Hue\nBreathing", "RGB Mode: Hue Breathing"),
-    K("RGB_KC_27", "Hue\nPendulum", "RGB Mode: Hue Pendulum"),
-    K("RGB_KC_28", "Hue\nWave", "RGB Mode: Hue Wave"),
-    K("RGB_KC_29", "Pixel\nFractal", "RGB Mode: Pixel Fractal"),
-    K("RGB_KC_30", "Pixel\nFlow", "RGB Mode: Pixel Flow"),
-    K("RGB_KC_31", "Pixel\nRain", "RGB Mode: Pixel Rain"),
-    K("RGB_KC_32", "Typing\nHeatmap", "RGB Mode: Typing Heatmap"),
-    K("RGB_KC_33", "Digital\nRain", "RGB Mode: Digital Rain"),
-    K("RGB_KC_34", "Solid\nReactive\nSimple", "RGB Mode: Solid Reactive Simple"),
-    K("RGB_KC_35", "Solid\nReactive", "RGB Mode: Solid Reactive"),
-    K("RGB_KC_36", "Solid\nReactive\nWide", "RGB Mode: Solid Reactive Wide"),
-    K("RGB_KC_37", "Solid\nReactive\nMultiWide", "RGB Mode: Solid Reactive MultiWide"),
-    K("RGB_KC_38", "Solid\nReactive\nCross", "RGB Mode: Solid Reactive Cross"),
-    K("RGB_KC_39", "Solid\nReactive\nMultiCross", "RGB Mode: Solid Reactive MultiCross"),
-    K("RGB_KC_40", "Solid\nReactive\nNexus", "RGB Mode: Solid Reactive Nexus"),
-    K("RGB_KC_41", "Solid\nReactive\nMultiNexus", "RGB Mode: Solid Reactive MultiNexus"),
-    K("RGB_KC_42", "Splash", "RGB Mode: Splash"),
-    K("RGB_KC_43", "MultiSplash", "RGB Mode: MultiSplash"),
-    K("RGB_KC_44", "Solid\nSplash", "RGB Mode: Solid Splash"),
-    K("RGB_KC_45", "Solid\nMultiSplash", "RGB Mode: Solid MultiSplash"),
-    K("RGB_MIDISWITCH", "MIDI\nSwitch\nAuto Light", "RGB Mode: MIDI Switch Auto Light"),
+    K("RGB_KC_1", "None", "Lighting effect: None"),
+    K("RGB_KC_2", "Solid\nColor", "Lighting effect: Solid Color"),
+    K("RGB_KC_3", "Alphas\nMods", "Lighting effect: Alphas Mods"),
+    K("RGB_KC_4", "Gradient\nUp Down", "Lighting effect: Gradient Up Down"),
+    K("RGB_KC_5", "Gradient\nLeft Right", "Lighting effect: Gradient Left Right"),
+    K("RGB_KC_6", "Breathing", "Lighting effect: Breathing"),
+    K("RGB_KC_7", "Band SAT", "Lighting effect: Band Saturation"),
+    K("RGB_KC_8", "Band VAL", "Lighting effect: Band Brightness"),
+    K("RGB_KC_9", "Band\nPinwheel SAT", "Lighting effect: Band Pinwheel Saturation"),
+    K("RGB_KC_10", "Band\nPinwheel VAL", "Lighting effect: Band Pinwheel Brightness"),
+    K("RGB_KC_11", "Band\nSpiral SAT", "Lighting effect: Band Spiral Saturation"),
+    K("RGB_KC_12", "Band\nSpiral VAL", "Lighting effect: Band Spiral Brightness"),
+    K("RGB_KC_13", "Cycle\nAll", "Lighting effect: Cycle All"),
+    K("RGB_KC_14", "Cycle\nLeft Right", "Lighting effect: Cycle Left Right"),
+    K("RGB_KC_15", "Cycle\nUp Down", "Lighting effect: Cycle Up Down"),
+    K("RGB_KC_16", "Cycle\nOut In", "Lighting effect: Cycle Out In"),
+    K("RGB_KC_17", "Cycle\nOut In Dual", "Lighting effect: Cycle Out In Dual"),
+    K("RGB_KC_18", "Rainbow\nMoving\nChevron", "Lighting effect: Rainbow Moving Chevron"),
+    K("RGB_KC_19", "Cycle\nPinwheel", "Lighting effect: Cycle Pinwheel"),
+    K("RGB_KC_20", "Cycle\nSpiral", "Lighting effect: Cycle Spiral"),
+    K("RGB_KC_21", "Dual\nBeacon", "Lighting effect: Dual Beacon"),
+    K("RGB_KC_22", "Rainbow\nBeacon", "Lighting effect: Rainbow Beacon"),
+    K("RGB_KC_23", "Rainbow\nPinwheels", "Lighting effect: Rainbow Pinwheels"),
+    K("RGB_KC_24", "Raindrops", "Lighting effect: Raindrops"),
+    K("RGB_KC_25", "Jellybean\nRaindrops", "Lighting effect: Jellybean Raindrops"),
+    K("RGB_KC_26", "Hue\nBreathing", "Lighting effect: Hue Breathing"),
+    K("RGB_KC_27", "Hue\nPendulum", "Lighting effect: Hue Pendulum"),
+    K("RGB_KC_28", "Hue\nWave", "Lighting effect: Hue Wave"),
+    K("RGB_KC_29", "Pixel\nFractal", "Lighting effect: Pixel Fractal"),
+    K("RGB_KC_30", "Pixel\nFlow", "Lighting effect: Pixel Flow"),
+    K("RGB_KC_31", "Pixel\nRain", "Lighting effect: Pixel Rain"),
+    K("RGB_KC_32", "Typing\nHeatmap", "Lighting effect: Typing Heatmap"),
+    K("RGB_KC_33", "Digital\nRain", "Lighting effect: Digital Rain"),
+    K("RGB_KC_34", "Solid\nReactive\nSimple", "Lighting effect: Solid Reactive Simple"),
+    K("RGB_KC_35", "Solid\nReactive", "Lighting effect: Solid Reactive"),
+    K("RGB_KC_36", "Solid\nReactive\nWide", "Lighting effect: Solid Reactive Wide"),
+    K("RGB_KC_37", "Solid\nReactive\nMultiWide", "Lighting effect: Solid Reactive MultiWide"),
+    K("RGB_KC_38", "Solid\nReactive\nCross", "Lighting effect: Solid Reactive Cross"),
+    K("RGB_KC_39", "Solid\nReactive\nMultiCross", "Lighting effect: Solid Reactive MultiCross"),
+    K("RGB_KC_40", "Solid\nReactive\nNexus", "Lighting effect: Solid Reactive Nexus"),
+    K("RGB_KC_41", "Solid\nReactive\nMultiNexus", "Lighting effect: Solid Reactive MultiNexus"),
+    K("RGB_KC_42", "Splash", "Lighting effect: Splash"),
+    K("RGB_KC_43", "MultiSplash", "Lighting effect: MultiSplash"),
+    K("RGB_KC_44", "Solid\nSplash", "Lighting effect: Solid Splash"),
+    K("RGB_KC_45", "Solid\nMultiSplash", "Lighting effect: Solid MultiSplash"),
+    K("RGB_MIDISWITCH", "MIDI\nSwitch\nAuto Light", "Lighting effect: MIDI Switch Auto Light"),
     # (RGB_KC_46 / RGB_KC_47 @ 0xC4A4/0xC4A5 repurposed as EXWHEEL_SC / EXWHEEL_BPM
     #  touch dials — they were non-functional placeholders here; the real Reactive
     #  Lightning/Ripple modes are selected via the Lighting picker.)
-    K("RGB_KC_48", "Reactive\nFireworks", "RGB Mode: Reactive Fireworks"),
-    K("RGB_KC_49", "Comet\nTrail", "RGB Mode: Comet Trail"),
-    K("RGB_KC_50", "Tetris\nVertical", "RGB Mode: Tetris Vertical"),
-    K("RGB_KC_51", "Tetris\nHorizontal", "RGB Mode: Tetris Horizontal"),
-    K("RGB_KC_52", "Fireplace", "RGB Mode: Fireplace"),
-    K("RGB_KC_53", "Pong", "RGB Mode: Pong"),
-    K("RGB_KC_54", "L/R Sweep\nStatic", "RGB Mode: L/R Sweep Static"),
-    K("RGB_KC_55", "L/R Sweep\nRainbow", "RGB Mode: L/R Sweep Rainbow"),
-    K("RGB_KC_56", "L/R Sweep\nRandom", "RGB Mode: L/R Sweep Random"),
-    K("RGB_KC_57", "Custom\nSlot 1", "RGB Mode: Custom Slot 1"),
-    K("RGB_KC_58", "Custom\nSlot 2", "RGB Mode: Custom Slot 2"),
-    K("RGB_KC_59", "Custom\nSlot 3", "RGB Mode: Custom Slot 3"),
-    K("RGB_KC_60", "Custom\nSlot 4", "RGB Mode: Custom Slot 4"),
-    K("RGB_KC_61", "Custom\nSlot 5", "RGB Mode: Custom Slot 5"),
-    K("RGB_KC_62", "Custom\nSlot 6", "RGB Mode: Custom Slot 6"),
-    K("RGB_KC_63", "Custom\nSlot 7", "RGB Mode: Custom Slot 7"),
-    K("RGB_KC_64", "Custom\nSlot 8", "RGB Mode: Custom Slot 8"),
-    K("RGB_KC_65", "Custom\nSlot 9", "RGB Mode: Custom Slot 9"),
-    K("RGB_KC_66", "Custom\nSlot 10", "RGB Mode: Custom Slot 10"),
-    K("RGB_KC_67", "Custom\nSlot 11", "RGB Mode: Custom Slot 11"),
-    K("RGB_KC_68", "Custom\nSlot 12", "RGB Mode: Custom Slot 12"),
-    K("RGB_KC_69", "Custom\nSlot 13", "RGB Mode: Custom Slot 13"),
-    K("RGB_KC_70", "Custom\nSlot 14", "RGB Mode: Custom Slot 14"),
-    K("RGB_KC_71", "Custom\nSlot 15", "RGB Mode: Custom Slot 15"),
-    K("RGB_KC_72", "Custom\nSlot 16", "RGB Mode: Custom Slot 16"),
-    K("RGB_KC_73", "Custom\nSlot 17", "RGB Mode: Custom Slot 17"),
-    K("RGB_KC_74", "Custom\nSlot 18", "RGB Mode: Custom Slot 18"),
-    K("RGB_KC_75", "Custom\nSlot 19", "RGB Mode: Custom Slot 19"),
-    K("RGB_KC_76", "Custom\nSlot 20", "RGB Mode: Custom Slot 20"),
-    K("RGB_KC_77", "Custom\nSlot 21", "RGB Mode: Custom Slot 21"),
-    K("RGB_KC_78", "Custom\nSlot 22", "RGB Mode: Custom Slot 22"),
-    K("RGB_KC_79", "Custom\nSlot 23", "RGB Mode: Custom Slot 23"),
-    K("RGB_KC_80", "Custom\nSlot 24", "RGB Mode: Custom Slot 24"),
-    K("RGB_KC_81", "Custom\nSlot 25", "RGB Mode: Custom Slot 25"),
-    K("RGB_KC_82", "Custom\nSlot 26", "RGB Mode: Custom Slot 26"),
-    K("RGB_KC_83", "Custom\nSlot 27", "RGB Mode: Custom Slot 27"),
-    K("RGB_KC_84", "Custom\nSlot 28", "RGB Mode: Custom Slot 28"),
-    K("RGB_KC_85", "Custom\nSlot 29", "RGB Mode: Custom Slot 29"),
-    K("RGB_KC_86", "Custom\nSlot 30", "RGB Mode: Custom Slot 30"),
-    K("RGB_KC_87", "Custom\nSlot 31", "RGB Mode: Custom Slot 31"),
-    K("RGB_KC_88", "Custom\nSlot 32", "RGB Mode: Custom Slot 32"),
-    K("RGB_KC_89", "Custom\nSlot 33", "RGB Mode: Custom Slot 33"),
-    K("RGB_KC_90", "Custom\nSlot 34", "RGB Mode: Custom Slot 34"),
-    K("RGB_KC_91", "Custom\nSlot 35", "RGB Mode: Custom Slot 35"),
-    K("RGB_KC_92", "Custom\nSlot 36", "RGB Mode: Custom Slot 36"),
-    K("RGB_KC_93", "Custom\nSlot 37", "RGB Mode: Custom Slot 37"),
-    K("RGB_KC_94", "Custom\nSlot 38", "RGB Mode: Custom Slot 38"),
-    K("RGB_KC_95", "Custom\nSlot 39", "RGB Mode: Custom Slot 39"),
-    K("RGB_KC_96", "Custom\nSlot 40", "RGB Mode: Custom Slot 40"),
-    K("RGB_KC_97", "Custom\nSlot 41", "RGB Mode: Custom Slot 41"),
-    K("RGB_KC_98", "Custom\nSlot 42", "RGB Mode: Custom Slot 42"),
-    K("RGB_KC_99", "Custom\nSlot 43", "RGB Mode: Custom Slot 43"),
-    K("RGB_KC_100", "Custom\nSlot 44", "RGB Mode: Custom Slot 44"),
-    K("RGB_KC_101", "Custom\nSlot 45", "RGB Mode: Custom Slot 45"),
-    K("RGB_KC_102", "Custom\nSlot 46", "RGB Mode: Custom Slot 46"),
-    K("RGB_KC_103", "Custom\nSlot 47", "RGB Mode: Custom Slot 47"),
-    K("RGB_KC_104", "Custom\nSlot 48", "RGB Mode: Custom Slot 48"),
-    K("RGB_KC_105", "Custom\nSlot 49", "RGB Mode: Custom Slot 49"),
-    K("RGB_KC_106", "Random 1\nLoop", "RGB Mode: Random 1 - Loop"),
-    K("RGB_KC_107", "Random 2\nLoop", "RGB Mode: Random 2 - Loop"),
-    K("RGB_KC_108", "Random 3\nLoop", "RGB Mode: Random 3 - Loop"),
-    K("RGB_KC_109", "Random 1\nBPM", "RGB Mode: Random 1 - BPM"),
-    K("RGB_KC_110", "Random 2\nBPM", "RGB Mode: Random 2 - BPM"),
-    K("RGB_KC_111", "Random 3\nBPM", "RGB Mode: Random 3 - BPM"),
-    K("RGB_KC_112", "Random 1\nManual", "RGB Mode: Random 1 - Manual"),
-    K("RGB_KC_113", "Random 2\nManual", "RGB Mode: Random 2 - Manual"),
-    K("RGB_KC_114", "Random 3\nManual", "RGB Mode: Random 3 - Manual"),
+    K("RGB_KC_48", "Reactive\nFireworks", "Lighting effect: Reactive Fireworks"),
+    K("RGB_KC_49", "Comet\nTrail", "Lighting effect: Comet Trail"),
+    K("RGB_KC_50", "Tetris\nVertical", "Lighting effect: Tetris Vertical"),
+    K("RGB_KC_51", "Tetris\nHorizontal", "Lighting effect: Tetris Horizontal"),
+    K("RGB_KC_52", "Fireplace", "Lighting effect: Fireplace"),
+    K("RGB_KC_53", "Pong", "Lighting effect: Pong"),
+    K("RGB_KC_54", "L/R Sweep\nStatic", "Lighting effect: L/R Sweep Static"),
+    K("RGB_KC_55", "L/R Sweep\nRainbow", "Lighting effect: L/R Sweep Rainbow"),
+    K("RGB_KC_56", "L/R Sweep\nRandom", "Lighting effect: L/R Sweep Random"),
+    K("RGB_KC_57", "Custom\nSlot 1", "Lighting effect: Custom Slot 1"),
+    K("RGB_KC_58", "Custom\nSlot 2", "Lighting effect: Custom Slot 2"),
+    K("RGB_KC_59", "Custom\nSlot 3", "Lighting effect: Custom Slot 3"),
+    K("RGB_KC_60", "Custom\nSlot 4", "Lighting effect: Custom Slot 4"),
+    K("RGB_KC_61", "Custom\nSlot 5", "Lighting effect: Custom Slot 5"),
+    K("RGB_KC_62", "Custom\nSlot 6", "Lighting effect: Custom Slot 6"),
+    K("RGB_KC_63", "Custom\nSlot 7", "Lighting effect: Custom Slot 7"),
+    K("RGB_KC_64", "Custom\nSlot 8", "Lighting effect: Custom Slot 8"),
+    K("RGB_KC_65", "Custom\nSlot 9", "Lighting effect: Custom Slot 9"),
+    K("RGB_KC_66", "Custom\nSlot 10", "Lighting effect: Custom Slot 10"),
+    K("RGB_KC_67", "Custom\nSlot 11", "Lighting effect: Custom Slot 11"),
+    K("RGB_KC_68", "Custom\nSlot 12", "Lighting effect: Custom Slot 12"),
+    K("RGB_KC_69", "Custom\nSlot 13", "Lighting effect: Custom Slot 13"),
+    K("RGB_KC_70", "Custom\nSlot 14", "Lighting effect: Custom Slot 14"),
+    K("RGB_KC_71", "Custom\nSlot 15", "Lighting effect: Custom Slot 15"),
+    K("RGB_KC_72", "Custom\nSlot 16", "Lighting effect: Custom Slot 16"),
+    K("RGB_KC_73", "Custom\nSlot 17", "Lighting effect: Custom Slot 17"),
+    K("RGB_KC_74", "Custom\nSlot 18", "Lighting effect: Custom Slot 18"),
+    K("RGB_KC_75", "Custom\nSlot 19", "Lighting effect: Custom Slot 19"),
+    K("RGB_KC_76", "Custom\nSlot 20", "Lighting effect: Custom Slot 20"),
+    K("RGB_KC_77", "Custom\nSlot 21", "Lighting effect: Custom Slot 21"),
+    K("RGB_KC_78", "Custom\nSlot 22", "Lighting effect: Custom Slot 22"),
+    K("RGB_KC_79", "Custom\nSlot 23", "Lighting effect: Custom Slot 23"),
+    K("RGB_KC_80", "Custom\nSlot 24", "Lighting effect: Custom Slot 24"),
+    K("RGB_KC_81", "Custom\nSlot 25", "Lighting effect: Custom Slot 25"),
+    K("RGB_KC_82", "Custom\nSlot 26", "Lighting effect: Custom Slot 26"),
+    K("RGB_KC_83", "Custom\nSlot 27", "Lighting effect: Custom Slot 27"),
+    K("RGB_KC_84", "Custom\nSlot 28", "Lighting effect: Custom Slot 28"),
+    K("RGB_KC_85", "Custom\nSlot 29", "Lighting effect: Custom Slot 29"),
+    K("RGB_KC_86", "Custom\nSlot 30", "Lighting effect: Custom Slot 30"),
+    K("RGB_KC_87", "Custom\nSlot 31", "Lighting effect: Custom Slot 31"),
+    K("RGB_KC_88", "Custom\nSlot 32", "Lighting effect: Custom Slot 32"),
+    K("RGB_KC_89", "Custom\nSlot 33", "Lighting effect: Custom Slot 33"),
+    K("RGB_KC_90", "Custom\nSlot 34", "Lighting effect: Custom Slot 34"),
+    K("RGB_KC_91", "Custom\nSlot 35", "Lighting effect: Custom Slot 35"),
+    K("RGB_KC_92", "Custom\nSlot 36", "Lighting effect: Custom Slot 36"),
+    K("RGB_KC_93", "Custom\nSlot 37", "Lighting effect: Custom Slot 37"),
+    K("RGB_KC_94", "Custom\nSlot 38", "Lighting effect: Custom Slot 38"),
+    K("RGB_KC_95", "Custom\nSlot 39", "Lighting effect: Custom Slot 39"),
+    K("RGB_KC_96", "Custom\nSlot 40", "Lighting effect: Custom Slot 40"),
+    K("RGB_KC_97", "Custom\nSlot 41", "Lighting effect: Custom Slot 41"),
+    K("RGB_KC_98", "Custom\nSlot 42", "Lighting effect: Custom Slot 42"),
+    K("RGB_KC_99", "Custom\nSlot 43", "Lighting effect: Custom Slot 43"),
+    K("RGB_KC_100", "Custom\nSlot 44", "Lighting effect: Custom Slot 44"),
+    K("RGB_KC_101", "Custom\nSlot 45", "Lighting effect: Custom Slot 45"),
+    K("RGB_KC_102", "Custom\nSlot 46", "Lighting effect: Custom Slot 46"),
+    K("RGB_KC_103", "Custom\nSlot 47", "Lighting effect: Custom Slot 47"),
+    K("RGB_KC_104", "Custom\nSlot 48", "Lighting effect: Custom Slot 48"),
+    K("RGB_KC_105", "Custom\nSlot 49", "Lighting effect: Custom Slot 49"),
+    K("RGB_KC_106", "Random 1\nLoop", "Lighting effect: Random 1 - Loop"),
+    K("RGB_KC_107", "Random 2\nLoop", "Lighting effect: Random 2 - Loop"),
+    K("RGB_KC_108", "Random 3\nLoop", "Lighting effect: Random 3 - Loop"),
+    K("RGB_KC_109", "Random 1\nBPM", "Lighting effect: Random 1 - BPM"),
+    K("RGB_KC_110", "Random 2\nBPM", "Lighting effect: Random 2 - BPM"),
+    K("RGB_KC_111", "Random 3\nBPM", "Lighting effect: Random 3 - BPM"),
+    K("RGB_KC_112", "Random 1\nManual", "Lighting effect: Random 1 - Manual"),
+    K("RGB_KC_113", "Random 2\nManual", "Lighting effect: Random 2 - Manual"),
+    K("RGB_KC_114", "Random 3\nManual", "Lighting effect: Random 3 - Manual"),
 ]
 
 KEYCODES_RGB_KC_CUSTOM2 = [
@@ -52116,25 +52426,25 @@ KEYCODES_EXWHEEL = [
 ]
 
 KEYCODES_RGB_KC_COLOR = [
-    K("RGB_KC_COLOR_1", "Azure", "RGB Color: Azure"),
-    K("RGB_KC_COLOR_2", "Black", "RGB Color: Black/Off"),
-    K("RGB_KC_COLOR_3", "Blue", "RGB Color: Blue"),
-    K("RGB_KC_COLOR_4", "Chartreuse", "RGB Color: Chartreuse"),
-    K("RGB_KC_COLOR_5", "Coral", "RGB Color: Coral"),
-    K("RGB_KC_COLOR_6", "Cyan", "RGB Color: Cyan"),
-    K("RGB_KC_COLOR_7", "Gold", "RGB Color: Gold"),
-    K("RGB_KC_COLOR_8", "Goldenrod", "RGB Color: Goldenrod"),
-    K("RGB_KC_COLOR_9", "Green", "RGB Color: Green"),
-    K("RGB_KC_COLOR_10", "Magenta", "RGB Color: Magenta"),
-    K("RGB_KC_COLOR_11", "Orange", "RGB Color: Orange"),
-    K("RGB_KC_COLOR_12", "Pink", "RGB Color: Pink"),
-    K("RGB_KC_COLOR_13", "Purple", "RGB Color: Purple"),
-    K("RGB_KC_COLOR_14", "Red", "RGB Color: Red"),
-    K("RGB_KC_COLOR_15", "Spring Green", "RGB Color: Spring Green"),
-    K("RGB_KC_COLOR_16", "Teal", "RGB Color: Teal"),
-    K("RGB_KC_COLOR_17", "Turquoise", "RGB Color: Turquoise"),
-    K("RGB_KC_COLOR_18", "White", "RGB Color: White"),
-    K("RGB_KC_COLOR_19", "Yellow", "RGB Color: Yellow")
+    K("RGB_KC_COLOR_1", "Azure", "Lighting colour: Azure"),
+    K("RGB_KC_COLOR_2", "Black", "Lighting colour: Black/Off"),
+    K("RGB_KC_COLOR_3", "Blue", "Lighting colour: Blue"),
+    K("RGB_KC_COLOR_4", "Chartreuse", "Lighting colour: Chartreuse"),
+    K("RGB_KC_COLOR_5", "Coral", "Lighting colour: Coral"),
+    K("RGB_KC_COLOR_6", "Cyan", "Lighting colour: Cyan"),
+    K("RGB_KC_COLOR_7", "Gold", "Lighting colour: Gold"),
+    K("RGB_KC_COLOR_8", "Goldenrod", "Lighting colour: Goldenrod"),
+    K("RGB_KC_COLOR_9", "Green", "Lighting colour: Green"),
+    K("RGB_KC_COLOR_10", "Magenta", "Lighting colour: Magenta"),
+    K("RGB_KC_COLOR_11", "Orange", "Lighting colour: Orange"),
+    K("RGB_KC_COLOR_12", "Pink", "Lighting colour: Pink"),
+    K("RGB_KC_COLOR_13", "Purple", "Lighting colour: Purple"),
+    K("RGB_KC_COLOR_14", "Red", "Lighting colour: Red"),
+    K("RGB_KC_COLOR_15", "Spring Green", "Lighting colour: Spring Green"),
+    K("RGB_KC_COLOR_16", "Teal", "Lighting colour: Teal"),
+    K("RGB_KC_COLOR_17", "Turquoise", "Lighting colour: Turquoise"),
+    K("RGB_KC_COLOR_18", "White", "Lighting colour: White"),
+    K("RGB_KC_COLOR_19", "Yellow", "Lighting colour: Yellow")
 ]
 # BASIC - MINOR PROGRESSIONS
 # Chord Progression Slot Keycodes (20 slots, interval-based system)
@@ -52714,6 +53024,22 @@ KEYCODES_LIVE_EXTRA = [
     K("SCREEN_STYLE_PREV", "Screen\nStyle\nPrevious", "Steps the screen style backwards"),
 ]
 
+# Random backing tracks in the loops (0xCA43-0xCA55): any genre, then one key per genre.
+RANDOM_LOOPS_GENRES = ["Basic", "Ballad", "Rock", "Funk", "R&B", "Disco", "Hip-Hop", "Electronic", "Reggae", "Latin", "Afro", "Blues", "Jazz", "Lo-Fi", "Club", "Jungle & D&B", "Trance", "Dream Pop"]
+KEYCODES_RANDOM_LOOPS = [
+    K("RANDOM_LOOPS", "Random\nLoops", "Loads a random backing track into the loops: a random genre and a random "
+                                       "preset each time. Press again to stop or start it."),
+] + [
+    K("RANDOM_LOOPS_GENRE_{}".format(_n + 1), "Random\n{}".format(_genre),
+      "Loads a random {} backing track into the loops. Press again to stop or start it.".format(_genre))
+    for _n, _genre in enumerate(RANDOM_LOOPS_GENRES)
+]
+
+KEYCODES_SET_STEP = [
+    K("SMARTCHORD_SET_DOWN", "SmartChord\nSet\n▼", "Previous SmartChord set. With no chord on, turns on the set last used."),
+    K("SMARTCHORD_SET_UP", "SmartChord\nSet\n▲", "Next SmartChord set. With no chord on, turns on the set last used."),
+]
+
 # Keys the keyboard handles that had a number (keycodes_v5 / v6) but no entry here.
 KEYCODES_ARP_MODES = [
     K("ARP_MODE_SINGLE", "Arp Mode\nSingle\nSynced", "Arpeggiator mode: one note at a time, in time with the tempo"),
@@ -53014,7 +53340,7 @@ def recreate_keycodes():
 
     KEYCODES.clear()
     KEYCODES.extend(KEYCODES_SPECIAL + KEYCODES_BASIC + KEYCODES_SHIFTED + KEYCODES_ISO + KEYCODES_LAYERS + KEYCODES_LAYERS_DF + KEYCODES_LAYERS_MO + KEYCODES_LAYERS_TG + KEYCODES_LAYERS_TT + KEYCODES_LAYERS_OSL + KEYCODES_LAYERS_TO + KEYCODES_LAYERS_LT +
-                    KEYCODES_BOOT + KEYCODES_MODIFIERS + KEYCODES_QUANTUM + KEYCODES_BACKLIGHT + KEYCODES_MEDIA + KEYCODES_MEDIA_UNSUPPORTED + KEYCODES_OLED + KEYCODES_SCREEN + KEYCODES_LIVE_EXTRA + KEYCODES_CLEAR + KEYCODES_RGB_KC_COLOR + KEYCODES_MIDI_OCTAVE2 + KEYCODES_MIDI_OCTAVE3 + KEYCODES_MIDI_KEY2 + KEYCODES_MIDI_KEY3 + KEYCODES_MIDI_VELOCITY2 + KEYCODES_MIDI_VELOCITY3 +
+                    KEYCODES_BOOT + KEYCODES_MODIFIERS + KEYCODES_QUANTUM + KEYCODES_BACKLIGHT + KEYCODES_MEDIA + KEYCODES_MEDIA_UNSUPPORTED + KEYCODES_OLED + KEYCODES_SCREEN + KEYCODES_LIVE_EXTRA + KEYCODES_RANDOM_LOOPS + KEYCODES_SET_STEP + KEYCODES_CLEAR + KEYCODES_RGB_KC_COLOR + KEYCODES_MIDI_OCTAVE2 + KEYCODES_MIDI_OCTAVE3 + KEYCODES_MIDI_KEY2 + KEYCODES_MIDI_KEY3 + KEYCODES_MIDI_VELOCITY2 + KEYCODES_MIDI_VELOCITY3 +
                     KEYCODES_TAP_DANCE + KEYCODES_MACRO + KEYCODES_MACRO_BASE + KEYCODES_EARTRAINER + KEYCODES_SAVE + KEYCODES_SETTINGS1 + KEYCODES_SETTINGS2 + KEYCODES_SETTINGS3 + KEYCODES_CHORDTRAINER + KEYCODES_USER + KEYCODES_HIDDEN + KEYCODES_MIDI+ KEYCODES_MIDI_CHANNEL_OS + KEYCODES_MIDI_CHANNEL_HOLD + KEYCODES_RGB_KC_CUSTOM + KEYCODES_RGB_KC_CUSTOM2 + KEYCODES_RGBSAVE + KEYCODES_MIDI_CHANNEL_KEYSPLIT + KEYCODES_MIDI_CHANNEL_KEYSPLIT2 + KEYCODES_KEYSPLIT_BUTTONS + KEYCODES_KEYSPLIT_PRESETS + KEYCODES_MIDI_TRANSPOSE_SELECT + KEYCODES_MIDI_KS_TRANSPOSE_SELECT + KEYCODES_MIDI_TS_TRANSPOSE_SELECT +
                     KEYCODES_MIDI_CC_FIXED+KEYCODES_MIDI_CC+KEYCODES_MIDI_CC_DOWN+KEYCODES_MIDI_CC_UP+KEYCODES_MOD_PRESS+KEYCODES_MIDI_BANK+KEYCODES_Program_Change+KEYCODES_MIDI_SMARTCHORDBUTTONS+KEYCODES_VELOCITY_STEPSIZE+KEYCODES_VELOCITY_SHUFFLE + KEYCODES_CC_ENCODERVALUE+ KEYCODES_EXWHEEL +
                     KEYCODES_MIDI_VELOCITY+KEYCODES_CC_STEPSIZE+KEYCODES_MIDI_CHANNEL+KEYCODES_MULTICHANNEL+KEYCODES_MIDI_UPDOWN+KEYCODES_MIDI_CHORD_0+KEYCODES_MIDI_CHORD_1+KEYCODES_MIDI_CHORD_2+KEYCODES_MIDI_CHORD_3+KEYCODES_MIDI_CHORD_4+KEYCODES_MIDI_CHORD_5+KEYCODES_MIDI_SPLIT+KEYCODES_MIDI_SPLIT2+
@@ -54908,6 +55234,27 @@ class keycodes_v5:
         "RHYTHM_SWING_DOWN": 0xCA40,
         "MICROTONAL_TOGGLE": 0xCA41,
         "SCREEN_STYLE_PREV": 0xCA42,
+        "RANDOM_LOOPS": 0xCA43,
+        "RANDOM_LOOPS_GENRE_1": 0xCA44,
+        "RANDOM_LOOPS_GENRE_2": 0xCA45,
+        "RANDOM_LOOPS_GENRE_3": 0xCA46,
+        "RANDOM_LOOPS_GENRE_4": 0xCA47,
+        "RANDOM_LOOPS_GENRE_5": 0xCA48,
+        "RANDOM_LOOPS_GENRE_6": 0xCA49,
+        "RANDOM_LOOPS_GENRE_7": 0xCA4A,
+        "RANDOM_LOOPS_GENRE_8": 0xCA4B,
+        "RANDOM_LOOPS_GENRE_9": 0xCA4C,
+        "RANDOM_LOOPS_GENRE_10": 0xCA4D,
+        "RANDOM_LOOPS_GENRE_11": 0xCA4E,
+        "RANDOM_LOOPS_GENRE_12": 0xCA4F,
+        "RANDOM_LOOPS_GENRE_13": 0xCA50,
+        "RANDOM_LOOPS_GENRE_14": 0xCA51,
+        "RANDOM_LOOPS_GENRE_15": 0xCA52,
+        "RANDOM_LOOPS_GENRE_16": 0xCA53,
+        "RANDOM_LOOPS_GENRE_17": 0xCA54,
+        "RANDOM_LOOPS_GENRE_18": 0xCA55,
+        "SMARTCHORD_SET_DOWN": 0xCA56,
+        "SMARTCHORD_SET_UP": 0xCA57,
 
         # Old per-key chord progression keycodes REMOVED (504 keycodes)
 
@@ -57458,6 +57805,27 @@ class keycodes_v6:
         "RHYTHM_SWING_DOWN": 0xCA40,
         "MICROTONAL_TOGGLE": 0xCA41,
         "SCREEN_STYLE_PREV": 0xCA42,
+        "RANDOM_LOOPS": 0xCA43,
+        "RANDOM_LOOPS_GENRE_1": 0xCA44,
+        "RANDOM_LOOPS_GENRE_2": 0xCA45,
+        "RANDOM_LOOPS_GENRE_3": 0xCA46,
+        "RANDOM_LOOPS_GENRE_4": 0xCA47,
+        "RANDOM_LOOPS_GENRE_5": 0xCA48,
+        "RANDOM_LOOPS_GENRE_6": 0xCA49,
+        "RANDOM_LOOPS_GENRE_7": 0xCA4A,
+        "RANDOM_LOOPS_GENRE_8": 0xCA4B,
+        "RANDOM_LOOPS_GENRE_9": 0xCA4C,
+        "RANDOM_LOOPS_GENRE_10": 0xCA4D,
+        "RANDOM_LOOPS_GENRE_11": 0xCA4E,
+        "RANDOM_LOOPS_GENRE_12": 0xCA4F,
+        "RANDOM_LOOPS_GENRE_13": 0xCA50,
+        "RANDOM_LOOPS_GENRE_14": 0xCA51,
+        "RANDOM_LOOPS_GENRE_15": 0xCA52,
+        "RANDOM_LOOPS_GENRE_16": 0xCA53,
+        "RANDOM_LOOPS_GENRE_17": 0xCA54,
+        "RANDOM_LOOPS_GENRE_18": 0xCA55,
+        "SMARTCHORD_SET_DOWN": 0xCA56,
+        "SMARTCHORD_SET_UP": 0xCA57,
 
         # Old per-key chord progression keycodes REMOVED (504 keycodes: C_CHORDPROG1-B_CHORDPROG42)
         # Replaced by 20 CPROG_SLOT keycodes above
@@ -62623,6 +62991,7 @@ class MainWindow(QMainWindow):
         # for what they play as tabs beside it (they used to be tabs of their own;
         # Multi Channel used to be a sub-tab of Settings).
         self.quickbuild = QuickBuildTab()
+        self.keymap_editor.set_quickbuild_reference(self.quickbuild.overview)
         self.quickbuild.add_editor(self.arpeggiator, "Arpeggiator")
         self.quickbuild.add_editor(self.step_sequencer, "Step Sequencer")
         self.quickbuild.add_editor(self.delay_tab, "Delay")
@@ -62630,7 +62999,9 @@ class MainWindow(QMainWindow):
                                      AutoFaderPage, SmartChordPage, SmartChordSetsPage,
                                      BackingTrackPage, SequenceChainPage)
         self.quickbuild.add_page(SmartChordPage(), "SmartChord")
-        self.quickbuild.add_page(SmartChordSetsPage(), "SmartChord Sets")
+        self.smartchord_sets_page = SmartChordSetsPage()
+        self.quickbuild.add_page(self.smartchord_sets_page, "SmartChord Sets")
+        self.keymap_editor.set_editor_opener(self.open_key_editor, self.smartchord_sets_page)
         self.quickbuild.add_page(KeySplitPage(), "KeySplit")
         self.quickbuild.add_page(
             self.MIDIswitchSettingsConfigurator.take_sub_tab("Multi Channel Settings"), "Multi Channel")
@@ -62644,7 +63015,7 @@ class MainWindow(QMainWindow):
         # Microtonal: tunings other than twelve equal notes (firmware 1.1.59)
         self.microtonal = MicrotonalTab()
 
-        # Advanced Keys: the special kinds of key, each of which used to be a
+        # Custom Keys: the special kinds of key, each of which used to be a
         # tab of its own
         self.advanced_keys = GroupedEditor("MainWindow")
         self.advanced_keys.add_editor(self.macro_recorder, "Macros")
@@ -62657,7 +63028,7 @@ class MainWindow(QMainWindow):
         # are saved and loaded from MIDIswitch Play.)
         self.editors = [(self.keymap_editor, "Keymap"), (self.trigger_settings, "Actuation"),
                         (self.velocity_tab, "Articulation"), (self.rgb_configurator, "Lighting"),
-                        (self.advanced_keys, "Advanced Keys"),
+                        (self.advanced_keys, "Custom Keys"),
                         (self.quickbuild, "QuickBuild"), (self.microtonal, "Microtonal"),
                         (self.midi_patchbay, "MIDI Link"),
                         (self.MIDIswitchSettingsConfigurator, "Settings"),
@@ -62676,7 +63047,7 @@ class MainWindow(QMainWindow):
             "Actuation": "How far each key goes down before it plays, and rapid trigger",
             "Articulation": "How your playing turns into velocity, aftertouch and legato",
             "Lighting": "Light effects, colours, brightness, key indicators, and the LCD screen: its colour, style and visualiser",
-            "Advanced Keys": "Macros, toggles, tap/hold keys, key shortcuts and dynamic keystrokes",
+            "Custom Keys": "Macros, toggles, tap/hold keys, key shortcuts and dynamic keystrokes",
             "QuickBuild": "One-press arpeggios, sequences, delays, chords, drums and more",
             "Microtonal": "Play in other tunings: quarter tones, 19, 22 and 31 notes to the octave, "
                           "just intonation, or your own",
@@ -63731,6 +64102,77 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentIndex(i)
                 return True
         return False
+
+    @staticmethod
+    def _show_slot(editor, tabs, slot):
+        """Bring slot `slot` of a numbered editor forward. These editors show only the slots
+        in use and a "+" tab that shows one more: "+" is pressed until the slot is there."""
+        for _ in range(slot + 1):
+            if slot < editor._visible_tab_count or tabs.count() <= editor._visible_tab_count:
+                break
+            tabs.setCurrentIndex(editor._visible_tab_count)       # the "+" tab
+        if slot < tabs.count() and slot < editor._visible_tab_count:
+            tabs.setCurrentIndex(slot)
+
+    def open_key_editor(self, code_id):
+        """The key information panel's "Open editor": opens the editor page of a key that
+        has one, on that key's slot. Returns True, or a sentence saying why it could not."""
+        import key_catalog
+        found = key_catalog.editor_of(code_id)
+        if found is None:
+            return tr("MainWindow", "This key has no editor page.")
+        kind, slot = found
+        custom = {"macro": ("Macros", self.macro_recorder, "tabs"), "toggle": ("Toggle", self.toggle_settings, "tabs"),
+                  "taphold": ("Tap/Hold", self.tap_dance, "tabs"), "dks": ("Dynamic Keystroke", self.dks_settings, "tabs"),
+                  "shortcut": ("Key Shortcuts", None, None)}
+        quick = {"arp": ("Arpeggiator", self.arpeggiator, "preset_tabs"),
+                 "seq": ("Step Sequencer", self.step_sequencer, "preset_tabs"),
+                 "delay": ("Delay", self.delay_tab, "tabs"), "scset": ("SmartChord Sets", None, None),
+                 "drum": ("Drum Machine", None, None), "keysplit": ("KeySplit", None, None)}
+        unavailable = tr("MainWindow", "That editor is not on offer for this keyboard.")
+        if kind == "quickbuild":
+            from PyQt5.QtWidgets import QAbstractItemView
+            from editor.quickbuild_tab import CATEGORY_EDITOR
+            overview = self.quickbuild.overview
+            if not self.show_editor(self.quickbuild):
+                return unavailable
+            try:
+                overview.load_if_needed()
+            except Exception:
+                pass
+            target = None
+            if overview.assignments is not None and slot < len(overview.assignments):
+                target = CATEGORY_EDITOR.get(overview.assignments[slot][0])
+            if target and self.quickbuild.open_tab(target):
+                return True
+            # nothing to edit further (a loop, a chord ...), or not set: its row in the list
+            self.quickbuild.open_tab("QuickBuild")
+            for row in range(overview.table.rowCount()):
+                item = overview.table.item(row, 0)
+                if item is not None and item.data(Qt.UserRole) == slot:
+                    overview.table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+                    break
+            return True
+        if kind in custom:
+            group, (label, editor, tabs) = self.advanced_keys, custom[kind]
+        else:
+            group, (label, editor, tabs) = self.quickbuild, quick[kind]
+        if not self.show_editor(group) or not group.open_tab(label):
+            return unavailable
+        try:
+            if editor is not None:
+                self._show_slot(editor, getattr(editor, tabs), slot)
+            elif kind == "scset":
+                from editor.qb_pages.smartchord_sets_page import BUILTIN, CUSTOM
+                from editor.smartchord_sets import SETS
+                page = self.smartchord_sets_page
+                if slot < len(SETS):
+                    page.rebuild_list((BUILTIN, slot))
+                elif slot - len(SETS) in page.csets:
+                    page.rebuild_list((CUSTOM, slot - len(SETS)))
+        except Exception:
+            pass        # the page is open; its slot could not be brought forward
+        return True
 
     def on_mode_changed(self):
         """Basic <-> Advanced (the switch at the top): show what that mode
@@ -78913,7 +79355,7 @@ class midiadvancedTab(QScrollArea):
             ("In/Out", "Show\nIn/Out\nOptions"),
             ("Touch Dial", "Show\nTouch Dial\nOptions"),
             ("Presets", "Show\nSetting\nPresets"),
-            ("Advanced Keys", "Show\nAdvanced\nKeys")
+            ("Advanced Keys", "Show\nCustom\nKeys")
         ]
         if include_sections is not None:
             all_sections = [s for s in all_sections if s[0] in include_sections]
@@ -81603,7 +82045,7 @@ class AdvancedKeysTab(QWidget):
     update_counts = MacroTab.update_counts
     _make_button = MacroTab._make_button
 
-    def __init__(self, parent, label="Advanced Keys"):
+    def __init__(self, parent, label="Custom Keys"):
         super().__init__(parent)
         self.label = label
         self.keyboard = None
@@ -84130,6 +84572,12 @@ class TabbedKeycodes(QWidget):
 
     def set_keyboard(self, keyboard):
         self._pal_kb = keyboard
+        # the DAW Control page's "Your DAW" box reads and saves the choice on this keyboard
+        if keyboard is not DAWTab._keyboard:
+            DAWTab._keyboard = keyboard
+            DAWTab._state = None
+            if DAWTab._instances:
+                DAWTab._refresh_state()
 
     def set_editors(self, macro_recorder=None, tap_dance_editor=None, dks_settings=None, toggle_settings=None, delay_settings=None):
         self._pal_editors = dict(macro_recorder=macro_recorder, tap_dance_editor=tap_dance_editor,
@@ -181532,6 +181980,13 @@ class KeycodeDisplay:
     def get_custom_name_label(cls, code_id):
         """Check if this keycode has a custom name from feature_names.
         Returns the custom label string (wrapped for button display) or None."""
+        name = cls.get_custom_name(code_id)
+        return cls._wrap_label(name) if name else None
+
+    @classmethod
+    def get_custom_name(cls, code_id):
+        """The name the user gave this macro, toggle, user arpeggio, user sequence or
+        user delay (as typed, on one line), or None."""
         try:
             from protocol.feature_names import (get_feature_name_manager,
                 FEATURE_MACRO, FEATURE_TOGGLE, FEATURE_ARP, FEATURE_SEQ, FEATURE_DELAY)
@@ -181541,21 +181996,21 @@ class KeycodeDisplay:
             if code_id.startswith("M") and code_id[1:].isdigit():
                 idx = int(code_id[1:])
                 if mgr.has_custom_name(FEATURE_MACRO, idx):
-                    return cls._wrap_label(mgr.get_name(FEATURE_MACRO, idx))
+                    return mgr.get_name(FEATURE_MACRO, idx)
 
             # Toggle: TGL_00-TGL_99
             if code_id.startswith("TGL_") and len(code_id) > 4 and code_id[4:].isdigit():
                 idx = int(code_id[4:])
                 if mgr.has_custom_name(FEATURE_TOGGLE, idx):
-                    return cls._wrap_label(mgr.get_name(FEATURE_TOGGLE, idx))
+                    return mgr.get_name(FEATURE_TOGGLE, idx)
 
-            # Arp user presets: ARP_PRESET_48-ARP_PRESET_67
+            # Arp user presets: ARP_PRESET_119-ARP_PRESET_158 (User 1-40)
             if code_id.startswith("ARP_PRESET_") and code_id[11:].isdigit():
                 idx = int(code_id[11:])
-                if idx >= 48:
-                    user_idx = idx - 48
+                if idx >= 119:
+                    user_idx = idx - 119
                     if mgr.has_custom_name(FEATURE_ARP, user_idx):
-                        return cls._wrap_label(mgr.get_name(FEATURE_ARP, user_idx))
+                        return mgr.get_name(FEATURE_ARP, user_idx)
 
             # Seq user presets: SEQ_PRESET_48-SEQ_PRESET_67
             if code_id.startswith("SEQ_PRESET_") and code_id[11:].isdigit():
@@ -181563,7 +182018,7 @@ class KeycodeDisplay:
                 if idx >= 48:
                     user_idx = idx - 48
                     if mgr.has_custom_name(FEATURE_SEQ, user_idx):
-                        return cls._wrap_label(mgr.get_name(FEATURE_SEQ, user_idx))
+                        return mgr.get_name(FEATURE_SEQ, user_idx)
 
             # Delay user slots: DELAY_49-DELAY_98 (unified index, user starts at 49)
             if code_id.startswith("DELAY_") and code_id[6:].isdigit():
@@ -181571,7 +182026,7 @@ class KeycodeDisplay:
                 if idx > 48:
                     user_idx = idx - 49
                     if mgr.has_custom_name(FEATURE_DELAY, user_idx):
-                        return cls._wrap_label(mgr.get_name(FEATURE_DELAY, user_idx))
+                        return mgr.get_name(FEATURE_DELAY, user_idx)
 
         except Exception:
             pass
@@ -247901,12 +248356,15 @@ class HomePage(QWidget):
 """The panel to the right of the keyboard picture on the Keymap page.
 
 KeyInfoPanel says what the selected key (or the tile under the mouse) is, in plain words,
-with the buttons to put it on the selected key and to keep it as a favourite.
+with the button to put it on the selected key. When the selected key is a Quick Build key
+the panel also says what that Quick Build is set to and lets it be changed.
 ScreenPanel is what "Edit screen" on the picture's screen opens in its place: the screen
 style as square tiles, the height of the guitar styles, the visualiser and the screen
 colour. It drives the controls of the Settings page (editor/matrix_test.py), so there is
 one place that talks to the keyboard and a change shows on the keyboard at once.
 """
+
+import re
 
 from PyQt5.QtCore import Qt, QRectF, QPointF, QSize, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
@@ -247917,7 +248375,7 @@ import key_catalog
 import ui_mode
 from themes import Theme
 from util import tr
-from widgets.key_picker import Flow, _Pill, _Themed, _mix, draw_label, family_qcolor, is_dark, ring_pen, store, TILE
+from widgets.key_picker import Flow, _Pill, _Themed, _mix, draw_label, family_qcolor, is_dark, ring_pen, TILE
 
 
 def _t(text):
@@ -247964,11 +248422,22 @@ def paint_screen_style(qp, rect, value, colour):
                 continue
             qp.drawRect(QRectF(r.left() + (i + 1) * kw - kw * 0.28, top, kw * 0.56, kh * 0.58))
     elif kind == "Piano Roll":
+        # a small piano along the bottom, note bars rising above it (time runs upwards)
+        keys = 10
+        kw = w / keys
+        piano_top = r.top() + h * 0.76
+        for i in range(keys):
+            qp.drawRect(QRectF(r.left() + i * kw, piano_top, kw, h * 0.24))
         qp.setBrush(colour)
+        for i in range(keys - 1):
+            if i % 7 in (2, 6):
+                continue
+            qp.drawRect(QRectF(r.left() + (i + 1) * kw - kw * 0.25, piano_top, kw * 0.5, h * 0.13))
         qp.setPen(Qt.NoPen)
-        for x, y, length in ((0.05, 0.62, 0.25), (0.22, 0.44, 0.30), (0.45, 0.28, 0.22), (0.60, 0.52, 0.32),
-                             (0.32, 0.74, 0.20), (0.74, 0.18, 0.20)):
-            qp.drawRoundedRect(QRectF(r.left() + x * w, r.top() + y * h, length * w, h * 0.09), 1.5, 1.5)
+        for key, bottom, length in ((0, 0.66, 0.30), (2, 0.50, 0.38), (4, 0.70, 0.22), (5, 0.34, 0.26),
+                                    (7, 0.62, 0.44), (9, 0.40, 0.30)):
+            qp.drawRoundedRect(QRectF(r.left() + key * kw + kw * 0.15, r.top() + (bottom - length) * h,
+                                      kw * 0.7, length * h), 1, 1)
     elif kind == "Stave":
         for i in range(5):
             y = r.top() + h * (0.26 + i * 0.12)
@@ -247977,39 +248446,65 @@ def paint_screen_style(qp, rect, value, colour):
         for x, y in ((0.22, 0.62), (0.45, 0.44), (0.68, 0.56), (0.88, 0.32)):
             qp.drawEllipse(QPointF(r.left() + x * w, r.top() + y * h), h * 0.065, h * 0.05)
     elif kind == "Grid":
-        cols, rows = 7, 4
-        cw, ch = w / cols, h * 0.8 / rows
-        lit = {(1, 1), (2, 2), (4, 1), (5, 3), (3, 0)}
+        # the keyboard's own 5 rows of 14 keys
+        cols, rows = 14, 5
+        cw, ch = w / cols, h / rows
+        gap = max(0.5, min(cw, ch) * 0.16)
+        lit = {(2, 1), (5, 1), (9, 2), (3, 3), (6, 3), (11, 0), (12, 3)}
+        faint = QColor(colour)
+        faint.setAlphaF(0.30)
+        qp.setPen(Qt.NoPen)
         for row in range(rows):
             for col in range(cols):
-                cell = QRectF(r.left() + col * cw + 1, r.top() + h * 0.1 + row * ch + 1, cw - 2, ch - 2)
-                qp.setBrush(colour if (col, row) in lit else Qt.NoBrush)
-                qp.drawRoundedRect(cell, 1.5, 1.5)
-    elif kind in ("Tab", "Fretboard", "Tab+Fret"):
-        top, height = r.top() + h * 0.18, h * 0.64
-        if kind == "Tab+Fret":
-            height = h * 0.34
-            top = r.top() + h * 0.10
-        if kind != "Fretboard":
-            for i in range(6):
-                y = top + height * i / 5.0
-                qp.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-            qp.setBrush(colour)
-            for x, line in ((0.2, 1), (0.42, 3), (0.62, 2), (0.82, 4)):
-                qp.drawEllipse(QPointF(r.left() + x * w, top + height * line / 5.0), h * 0.045, h * 0.045)
-        if kind != "Tab":
-            ftop, fheight = (top, height) if kind == "Fretboard" else (r.top() + h * 0.56, h * 0.34)
-            qp.setBrush(Qt.NoBrush)
-            qp.drawRect(QRectF(r.left(), ftop, w, fheight))
-            for i in range(1, 6):
-                x = r.left() + w * i / 6.0
-                qp.drawLine(QPointF(x, ftop), QPointF(x, ftop + fheight))
-            for i in range(1, 4):
-                y = ftop + fheight * i / 4.0
-                qp.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-            qp.setBrush(colour)
-            for x, y in ((1.5, 1), (3.5, 2), (4.5, 3)):
-                qp.drawEllipse(QPointF(r.left() + w * x / 6.0, ftop + fheight * y / 4.0), h * 0.05, h * 0.05)
+                qp.setBrush(colour if (col, row) in lit else faint)
+                qp.drawRect(QRectF(r.left() + col * cw + gap / 2, r.top() + row * ch + gap / 2, cw - gap, ch - gap))
+    elif kind == "Tab":
+        _paint_tab(qp, r, colour)
+    elif kind == "Fretboard":
+        # a neck lying on its side: the nut at the left, frets across, dots where the fingers go
+        top, height = r.top() + h * 0.20, h * 0.60
+        strings, frets = 6, 6
+        qp.drawRect(QRectF(r.left(), top, w, height))
+        qp.setPen(QPen(colour, max(1.8, h / 14.0)))
+        qp.drawLine(QPointF(r.left(), top), QPointF(r.left(), top + height))       # the nut
+        qp.setPen(thin)
+        for i in range(1, frets):
+            x = r.left() + w * i / frets
+            qp.drawLine(QPointF(x, top), QPointF(x, top + height))
+        faint = QPen(thin)
+        faint_colour = QColor(colour)
+        faint_colour.setAlphaF(0.45)
+        faint.setColor(faint_colour)
+        qp.setPen(faint)
+        for i in range(1, strings - 1):
+            y = top + height * i / (strings - 1)
+            qp.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(colour)
+        dot = max(1.6, height / 9.0)
+        for fret, string in ((1, 4), (2, 2), (2, 3), (4, 1)):
+            qp.drawEllipse(QPointF(r.left() + w * (fret - 0.5) / frets, top + height * string / (strings - 1)), dot, dot)
+    elif kind == "Tab+Fret":
+        # a chord box at the left, the tab beside it
+        box = QRectF(r.left(), r.top() + h * 0.08, w * 0.30, h * 0.84)
+        strings, frets = 6, 4
+        qp.drawRect(box)
+        qp.setPen(QPen(colour, max(1.8, h / 14.0)))
+        qp.drawLine(box.topLeft(), box.topRight())                                   # the nut
+        qp.setPen(thin)
+        for i in range(1, strings - 1):
+            x = box.left() + box.width() * i / (strings - 1)
+            qp.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+        for i in range(1, frets):
+            y = box.top() + box.height() * i / frets
+            qp.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(colour)
+        dot = max(1.4, box.width() / 11.0)
+        for string, fret in ((1, 3), (2, 2), (4, 1)):
+            qp.drawEllipse(QPointF(box.left() + box.width() * string / (strings - 1),
+                                   box.top() + box.height() * (fret - 0.5) / frets), dot, dot)
+        _paint_tab(qp, QRectF(r.left() + w * 0.40, r.top(), w * 0.60, h), colour, numbers=((0.25, 1, "2"), (0.72, 3, "0")))
     else:       # Visualiser
         centre = r.center()
         for share in (0.14, 0.27, 0.40):
@@ -248017,6 +248512,35 @@ def paint_screen_style(qp, rect, value, colour):
         qp.setBrush(colour)
         qp.drawEllipse(centre, h * 0.05, h * 0.05)
     qp.restore()
+
+
+def _paint_tab(qp, r, colour, numbers=((0.14, 1, "3"), (0.40, 3, "0"), (0.64, 2, "2"), (0.88, 4, "5"))):
+    """Guitar tab in `r`: six lines with fret numbers sitting on them.
+    `numbers` is (place along the line 0-1, line 0-5, text)."""
+    w, h = r.width(), r.height()
+    top, height = r.top() + h * 0.12, h * 0.76
+    font = QFont(qp.font())
+    font.setPixelSize(max(6, int(round(height / 5.0 * 1.9))))
+    font.setBold(True)
+    qp.setFont(font)
+    half = font.pixelSize() * 0.42
+    pen = QPen(colour, max(1.0, h / 40.0))
+    for line in range(6):
+        y = top + height * line / 5.0
+        stops = sorted(r.left() + place * w for place, on, _text in numbers if on == line)
+        x = r.left()
+        qp.setPen(pen)
+        for stop in stops:                  # the line breaks where a number sits on it
+            if stop - half > x:
+                qp.drawLine(QPointF(x, y), QPointF(stop - half, y))
+            x = stop + half
+        if x < r.right():
+            qp.drawLine(QPointF(x, y), QPointF(r.right(), y))
+    qp.setPen(colour)
+    for place, line, text in numbers:
+        y = top + height * line / 5.0
+        box = QRectF(r.left() + place * w - 10, y - 10, 20, 20)
+        qp.drawText(box, Qt.AlignCenter, text)
 
 
 class ScreenPreview(QWidget):
@@ -248078,7 +248602,7 @@ class _StyleTile(QAbstractButton):
                            1.4 if Theme.is_pop() else 1))
         qp.drawRoundedRect(body, 7, 7)
         colour = family_qcolor("screen") if self.isChecked() else Theme.color("muted")
-        paint_screen_style(qp, QRectF(9, 7, self.width() - 18, 22), self.value, colour)
+        paint_screen_style(qp, QRectF(6, 5, self.width() - 12, 25), self.value, colour)
         draw_label(qp, QRectF(3, 31, self.width() - 6, 20), self.name, Theme.color("text"), max_lines=2,
                    sizes=(7, 6.5, 6), bold=self.isChecked())
         qp.end()
@@ -248174,7 +248698,6 @@ class _Chip(QWidget):
 class KeyInfoPanel(_Card):
 
     put = pyqtSignal(str)               # "Put on the selected key"
-    favourite = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -248195,9 +248718,45 @@ class KeyInfoPanel(_Card):
         self.about = _Themed("", token="muted", size=9)
         self.about.setWordWrap(True)
         layout.addWidget(self.about)
-        self.raw = _Themed("", token="dim", size=8)
-        self.raw.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(self.raw)
+        # a Quick Build key: what it is set to, and the form to change it (made when first needed)
+        self.selected_code = ""
+        self.qb_source = None
+        self.qb_form = None
+        self._qb = None
+        self._qb_state = None
+        self.qb_box = QWidget()
+        self.qb_layout = QVBoxLayout(self.qb_box)
+        self.qb_layout.setContentsMargins(0, 2, 0, 0)
+        self.qb_layout.setSpacing(5)
+        self.qb_now = _Themed("", size=9.5, bold=True)
+        self.qb_now.setWordWrap(True)
+        self.qb_layout.addWidget(self.qb_now)
+        self.qb_status = _Themed("", token="muted", size=8)
+        self.qb_status.setWordWrap(True)
+        self.qb_apply = QPushButton(_t("Change this Quick Build"))
+        self.qb_apply.setFocusPolicy(Qt.NoFocus)
+        self.qb_apply.clicked.connect(self._qb_apply)
+        self.qb_box.hide()
+        layout.addWidget(self.qb_box)
+        # a SmartChord set key: the chord each note plays
+        self.sets_source = None
+        self._sets_read = None
+        self.set_box = _Themed("", size=8.5)
+        self.set_box.setTextFormat(Qt.RichText)
+        self.set_box.setWordWrap(True)
+        self.set_box.hide()
+        layout.addWidget(self.set_box)
+        # a key that has an editor page of its own (a macro, a toggle, a user arpeggio ...)
+        self.editor_opener = None
+        self.editor_button = QPushButton(_t("Open editor"))
+        self.editor_button.setFocusPolicy(Qt.NoFocus)
+        self.editor_button.clicked.connect(self._open_editor)
+        self.editor_button.hide()
+        layout.addWidget(self.editor_button)
+        self.editor_note = _Themed("", token="muted", size=8)
+        self.editor_note.setWordWrap(True)
+        self.editor_note.hide()
+        layout.addWidget(self.editor_note)
         layout.addStretch(1)
         self.hint = _Themed(_t("Click a tile to put it on the selected key, or drag any tile straight onto a key."),
                             token="muted", size=8)
@@ -248208,12 +248767,6 @@ class KeyInfoPanel(_Card):
         self.put_button.setMinimumHeight(30)
         self.put_button.clicked.connect(lambda: self.put.emit(self.code))
         layout.addWidget(self.put_button)
-        self.favourite_button = QPushButton(_t("Add to favourites"))
-        self.favourite_button.setFocusPolicy(Qt.NoFocus)
-        self.favourite_button.setMinimumHeight(28)
-        self.favourite_button.clicked.connect(self._toggle_favourite)
-        layout.addWidget(self.favourite_button)
-        store().listeners.append(self._refresh_buttons)
         ui_mode.on_change(self._mode_changed)
         self.show_key("")
 
@@ -248223,18 +248776,10 @@ class KeyInfoPanel(_Card):
         except RuntimeError:
             pass
 
-    def _toggle_favourite(self):
-        if self.code:
-            store().toggle_favourite(self.code)
-            self.favourite.emit(self.code)
-
     def _refresh_buttons(self):
         self.objectName()
         known = bool(self.code)
         self.put_button.setEnabled(known and self.can_put)
-        self.favourite_button.setEnabled(known)
-        self.favourite_button.setText(_t("Remove from favourites") if store().is_favourite(self.code)
-                                      else _t("Add to favourites"))
         if Theme.is_pop():
             t = Theme.tokens()
             self.put_button.setStyleSheet(
@@ -248262,17 +248807,183 @@ class KeyInfoPanel(_Card):
             self.name.setText(_t("Pick a key"))
             self.about.setText(_t("Click a key on the keyboard, then a tile below. Point at a tile to read what "
                                   "it does."))
-            self.raw.setText("")
-            self.raw.hide()
         else:
             self.chip.set_family(key_catalog.family_of(self.code))
             self.name.setText(key_catalog.name_of(self.code))
             self.about.setText(key_catalog.description_of(self.code))
             self.about.setVisible(bool(self.about.text()))
-            advanced = not ui_mode.is_basic()
-            self.raw.setText(self.code if advanced else "")
-            self.raw.setVisible(advanced)
         self._refresh_buttons()
+        self._qb_refresh()
+        self._set_refresh()
+        self._editor_refresh()
+
+    # -- a key with an editor page, and a SmartChord set key --------------------------------
+
+    EDITOR_WORDS = {
+        "macro": "Opens this macro on the Custom Keys page.",
+        "toggle": "Opens this toggle on the Custom Keys page.",
+        "taphold": "Opens this Tap/Hold key on the Custom Keys page.",
+        "dks": "Opens this Dynamic Keystroke key on the Custom Keys page.",
+        "shortcut": "Opens the Key Shortcuts on the Custom Keys page.",
+        "quickbuild": "Opens the editor of what this Quick Build is set to.",
+        "arp": "Opens this arpeggio on the QuickBuild page.",
+        "seq": "Opens this sequence on the QuickBuild page.",
+        "delay": "Opens this delay on the QuickBuild page.",
+        "scset": "Opens this set on the QuickBuild page, under SmartChord Sets.",
+        "drum": "Opens the Drum Machine on the QuickBuild page.",
+        "keysplit": "Opens Key split on the QuickBuild page.",
+    }
+
+    def set_editor_opener(self, opener):
+        """`opener(code_id)` opens the editor page of that key and returns True, or a
+        sentence saying why it could not."""
+        self.editor_opener = opener
+
+    def set_sets_source(self, page):
+        """The QuickBuild page's SmartChord Sets tab: it reads the custom sets from the keyboard."""
+        self.sets_source = page
+
+    def _editor_refresh(self):
+        kind = key_catalog.editor_of(self.code)
+        show = kind is not None and not self._hovering and self.editor_opener is not None
+        self.editor_button.setVisible(show)
+        self.editor_note.setVisible(False)
+        if show:
+            self.editor_button.setToolTip(_t(self.EDITOR_WORDS.get(kind[0], "")))
+
+    def _open_editor(self):
+        if self.editor_opener is None or not self.code:
+            return
+        result = self.editor_opener(self.code)
+        if result is not True:
+            self.editor_note.setText(result or _t("That editor is not on offer for this keyboard."))
+            self.editor_note.show()
+
+    def _set_refresh(self):
+        kind = key_catalog.editor_of(self.code)
+        show = kind is not None and kind[0] == "scset" and not self._hovering
+        self.set_box.setVisible(show)
+        if not show:
+            return
+        self.about.hide()
+        self.hint.hide()
+        from editor.smartchord_sets import SETS, KEY_NAMES, chord_label
+        index = kind[1]
+        rows, note = [], ""
+        if index < len(SETS):
+            _name, _blurb, chords = SETS[index]
+            rows = [(KEY_NAMES[key], chord) for key, (chord, _notes) in enumerate(chords)]
+        else:
+            custom = index - len(SETS)
+            page = self.sets_source
+            entries = None
+            if page is not None and getattr(page, "app_config", None) is not None:
+                if self._sets_read is not page.app_config:     # read once for each keyboard
+                    self._sets_read = page.app_config
+                    try:
+                        page.shown()
+                    except Exception:
+                        pass
+                entries = page.csets.get(custom)
+                if entries is None:
+                    note = _t("This custom set is not made yet. Open the editor to make it.") if page.custom_ok \
+                        else _t("The app cannot read this keyboard's custom sets.")
+            else:
+                note = _t("Connect the keyboard to see this set.")
+            if entries is not None:
+                note = _t("Your own set: the editor changes its chords.")
+                rows = [(KEY_NAMES[key], _t("the note alone") if not chord else chord_label(key, chord))
+                        for key, (chord, _inversion) in enumerate(entries)]
+        muted = Theme.tokens().get("muted", "#888")
+        html = ""
+        if rows:
+            half = (len(rows) + 1) // 2
+            cells = []
+            for left, right in zip(rows[:half], rows[half:] + [("", "")] * (half - len(rows[half:]))):
+                cells.append("<tr><td style='color:{m}'>{}&nbsp;</td><td><b>{}</b></td>"
+                             "<td style='color:{m}'>&nbsp;&nbsp;&nbsp;{}&nbsp;</td><td><b>{}</b></td></tr>".format(
+                                 left[0], left[1], right[0], right[1], m=muted))
+            html = "<table cellspacing='0' cellpadding='1'>{}</table>".format("".join(cells))
+        if note:
+            html += "<div style='color:{}'>{}</div>".format(muted, note)
+        self.set_box.setText(html)
+
+    # -- a Quick Build key ----------------------------------------------------------------
+
+    def set_quickbuild_source(self, overview):
+        """`overview` is the Quick Build page's list (QuickBuildOverview): it holds what each
+        Quick Build is set to and sends a change, so this panel and that page stay in step."""
+        self.qb_source = overview
+        overview.listeners.append(self._qb_refresh)
+
+    def set_selected_code(self, code_id):
+        """The key that is selected on the keyboard (the panel may be showing another)."""
+        self.selected_code = code_id or ""
+
+    def _qb_refresh(self):
+        self.objectName()       # (RuntimeError if the panel is gone: the list then drops it)
+        match = re.match(r"^QB_MASTER_(\d+)$", self.code or "")
+        show = bool(match) and not self._hovering and self.code == self.selected_code and self.qb_source is not None
+        self.qb_box.setVisible(show)
+        self.hint.setVisible(not show)
+        if not show:
+            self._qb = None
+            self._qb_state = None
+            return
+        self.about.hide()
+        source = self.qb_source
+        qb = int(match.group(1)) - 1
+        try:
+            source.load_if_needed()
+        except Exception:
+            pass
+        if self.qb_form is None:
+            from editor.quickbuild_tab import ChangeForm
+            self.qb_form = ChangeForm(compact=True)
+            self.qb_form.changed.connect(self._qb_dirty)
+            self.qb_layout.addWidget(self.qb_form)
+            self.qb_layout.addWidget(self.qb_apply)
+            self.qb_layout.addWidget(self.qb_status)
+        known = source.assignments is not None and qb < len(source.assignments)
+        can = known and source.can_change
+        self.qb_form.setVisible(can)
+        self.qb_apply.setVisible(can)
+        if not known:
+            self._qb = None
+            self._qb_state = None
+            self.qb_now.setText(_t("The app cannot read this keyboard's Quick Builds."))
+            self.qb_status.setText("")
+            return
+        self.qb_now.setText(_t("Set to: {}").format(source.describe_row(qb)))
+        if not can:
+            self.qb_status.setText(_t("This keyboard's firmware only lets a Quick Build be changed on the keyboard."))
+            return
+        state = (qb, tuple(source.assignments[qb]), tuple(source.cc.get(qb, (0, 0))))
+        if state != self._qb_state:         # (not while the user is part-way through choosing)
+            self._qb, self._qb_state = qb, state
+            self.qb_form.set_values(*state[1], *state[2])
+            self.qb_status.setText("")
+        self._qb_dirty()
+
+    def _qb_chosen(self):
+        return tuple(self.qb_form.result_values()), tuple(self.qb_form.cc_values())
+
+    def _qb_dirty(self):
+        if self._qb_state is None or self.qb_form is None:
+            return
+        now, cc_now = self._qb_state[1], self._qb_state[2]
+        chosen, cc = self._qb_chosen()
+        self.qb_apply.setEnabled(chosen != now or (chosen[0] == 21 and cc != cc_now))
+
+    def _qb_apply(self):
+        if self._qb is None or self.qb_source is None:
+            return
+        chosen, cc = self._qb_chosen()
+        ok = self.qb_source.apply_change(self._qb, *chosen, *cc)       # (the Quick Build page's own send)
+        if ok:
+            self.qb_status.setText(_t("Changed. To set it up further, use the QuickBuild page."))
+        else:
+            self.qb_status.setText(self.qb_source.status.text())
 
 
 class ScreenPanel(_Card):
@@ -248473,22 +249184,21 @@ class ScreenPanel(_Card):
         self.cfg._pick_lcd_color()      # (the Settings page's own colour picker; the browser build makes it non-blocking)
         self.refresh()
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The key picker: a search box, Recent and Favourites, a two-column list of the key
-families, and the chosen family's keys as square tiles under small headings.
+"""The key picker: a search box, the list of the key families in
+two or three columns, and the chosen family's keys as square tiles under small headings.
 
 What goes where is key_catalog.py; this file only draws it. A tile is a SquareButton, so
 it can be clicked (the picker's keycode_changed signal, as the old tabs gave) or dragged
 onto a key. A family's tiles are made the first time the family is shown.
 """
 
-import json
 import sys
 
-from PyQt5.QtCore import Qt, QEvent, QMimeData, QPoint, QRect, QRectF, QSettings, QSize, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, QMimeData, QPoint, QRect, QRectF, QSize, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QDrag, QFont, QFontMetrics, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import (QAbstractButton, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                             QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
-                             QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import (QAbstractButton, QAbstractItemView, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                             QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSizePolicy,
+                             QStackedWidget, QVBoxLayout, QWidget)
 
 import key_catalog
 import ui_mode
@@ -248500,7 +249210,6 @@ from widgets.square_button import SquareButton, KEYCODE_PALETTE_MIME
 
 TILE = 64               # a tile's side, about the size of a keycap in the picture above
 GAP = 6
-RECENT_MAX = 20
 
 
 def _t(text):
@@ -248514,6 +249223,12 @@ def is_dark():
 def family_qcolor(family):
     """The family's colour for the theme in use (a neutral grey for a key of no family)."""
     colour = key_catalog.family_colour(family, is_dark())
+    return QColor(colour) if colour else Theme.color("dim")
+
+
+def code_qcolor(code_id):
+    """The colour of a key's bar: its family's, or its group's own (the Triple split keys)."""
+    colour = key_catalog.colour_of(code_id, is_dark())
     return QColor(colour) if colour else Theme.color("dim")
 
 
@@ -248577,68 +249292,6 @@ def draw_label(qp, rect, text, colour, max_lines=3, sizes=(8.5, 8, 7.5, 7, 6.5, 
 
 
 # ---------------------------------------------------------------------------------------------
-# Recent and favourites (kept in the settings, shared by every picker)
-# ---------------------------------------------------------------------------------------------
-
-class _Store:
-    def __init__(self):
-        self.listeners = []
-        self.recent = self._load("keypicker/recent")
-        self.favourites = self._load("keypicker/favourites")
-
-    @staticmethod
-    def _settings():
-        return QSettings("MIDIswitch", "SwitchStation")
-
-    def _load(self, key):
-        try:
-            value = json.loads(self._settings().value(key, "[]") or "[]")
-            return [str(v) for v in value if isinstance(v, str)]
-        except Exception:
-            return []
-
-    def _save(self):
-        settings = self._settings()
-        settings.setValue("keypicker/recent", json.dumps(self.recent))
-        settings.setValue("keypicker/favourites", json.dumps(self.favourites))
-        for listener in list(self.listeners):
-            try:
-                listener()
-            except RuntimeError:
-                self.listeners.remove(listener)      # (its widget is gone)
-
-    def add_recent(self, code_id):
-        if not code_id or code_id in ("KC_NO", "KC_TRNS"):
-            return
-        if self.recent[:1] == [code_id]:
-            return
-        self.recent = ([code_id] + [c for c in self.recent if c != code_id])[:RECENT_MAX]
-        self._save()
-
-    def is_favourite(self, code_id):
-        return code_id in self.favourites
-
-    def toggle_favourite(self, code_id):
-        if not code_id:
-            return
-        if code_id in self.favourites:
-            self.favourites.remove(code_id)
-        else:
-            self.favourites.append(code_id)
-        self._save()
-
-
-_store = None
-
-
-def store():
-    global _store
-    if _store is None:
-        _store = _Store()
-    return _store
-
-
-# ---------------------------------------------------------------------------------------------
 # Tiles
 # ---------------------------------------------------------------------------------------------
 
@@ -248654,6 +249307,9 @@ class KeyTile(SquareButton):
         self.family = key_catalog.family_of(code_id)
         self._label = label
         self.chosen = False
+        self.bar = None                 # (light, dark) when the bar is not the family's colour
+        if key_catalog.index().colour.get(code_id):
+            self.bar = key_catalog.index().colour[code_id]
         self.setFixedSize(TILE, TILE)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
@@ -248672,6 +249328,11 @@ class KeyTile(SquareButton):
 
     def label_text(self):
         return self._label if self._label is not None else key_catalog.label_of(self.keycode)
+
+    def bar_colour(self):
+        if self.bar:
+            return QColor(self.bar[1] if is_dark() else self.bar[0])
+        return family_qcolor(self.family)
 
     def set_chosen(self, chosen):
         if chosen != self.chosen:
@@ -248702,7 +249363,7 @@ class KeyTile(SquareButton):
         qp.fillPath(path, card)
         qp.save()
         qp.setClipPath(path)
-        qp.fillRect(QRectF(body.left(), body.top(), 5, body.height()), family_qcolor(self.family))
+        qp.fillRect(QRectF(body.left(), body.top(), 5, body.height()), self.bar_colour())
         qp.restore()
         if self.chosen:
             qp.setPen(ring_pen())
@@ -248735,6 +249396,7 @@ class PickTile(KeyTile):
         self.pick = pick
         super().__init__(code_id or _remembered.get(id(pick)) or pick.default_code(), parent=parent)
         self.family = pick.family or self.family
+        self.bar = pick.colour
         self._popup = None
         self._press_in_chip = False
 
@@ -248791,13 +249453,13 @@ class PickTile(KeyTile):
         colour = Theme.color("text") if self.isEnabled() else Theme.color("disabled")
         draw_label(qp, self.text_rect(), self.label_text(), colour, max_lines=2)
         chip = self.chip_rect()
-        family = family_qcolor(self.family)
+        family = self.bar_colour()
         qp.setPen(QPen(_mix(family, Theme.color("card"), 0.35), 1))
         qp.setBrush(_mix(Theme.color("card"), family, 0.22 if not is_dark() else 0.30))
         qp.drawRoundedRect(chip, 5, 5)
         font = QFont(qp.font())
         font.setBold(True)
-        plain = self.pick.chip_text(self.keycode) or ""
+        plain = self.pick.chip_shown(self.keycode) or ""
         text = plain + " \u25be"
         for candidate, size in ((text, 7.5), (text, 7), (text, 6.5), (plain, 6.5), (plain, 6)):
             font.setPointSizeF(size)
@@ -248814,10 +249476,13 @@ _remembered = {}        # id(Pick) -> the choice last made on its tile
 
 
 class PickPopup(QFrame):
-    """The choice behind a PickTile: a list (with a filter when it is long), a number, or
-    two numbers. Closes itself once a choice is made."""
+    """The choice behind a PickTile, always as a list to scroll: one list (with a filter
+    when it is long), or two lists side by side for a key made of two numbers. It opens on
+    the choice in use, in the middle of the list. Closes itself once a choice is made."""
 
     chosen = pyqtSignal(str)
+
+    ROWS = 12
 
     def __init__(self, pick, current, parent=None):
         super().__init__(parent, Qt.Popup)
@@ -248840,32 +249505,34 @@ class PickPopup(QFrame):
             about.setStyleSheet("color: {};".format(t["muted"]))
             about.setMaximumWidth(280)
             layout.addWidget(about)
-        self.spins = []
         self.filter = None
-        if pick.kind == "menu":
-            self._build_menu(layout, current)
-        elif pick.kind == "number":
-            self._build_numbers(layout, [(pick.unit or _t("Number"), pick.lo, pick.hi,
-                                          pick.value_of(current) if pick.value_of(current) is not None else pick.lo)])
+        self.list = None
+        self.pair = []              # the two lists of a two-number key
+        self._muted = t["muted"]
+        if pick.kind in ("menu", "number"):
+            self._build_list(layout, current or pick.default_code())
         elif pick.kind == "cc":
             parts = (current or "MI_CC_1_127").split("_")
-            self._build_numbers(layout, [(_t("CC number"), 0, 127, int(parts[2])), (_t("Value"), 0, 127, int(parts[3]))])
+            self._build_pair(layout, (_t("CC number"), 0, 127, int(parts[2])), (_t("Value"), 0, 127, int(parts[3])),
+                             _t("Choose the CC number, then click the value."))
         elif pick.kind == "range":
             parts = (current or "HE_VEL_RANGE_1_127").split("_")
-            self._build_numbers(layout, [(_t("Quietest"), 1, 127, int(parts[3])), (_t("Loudest"), 1, 127, int(parts[4]))])
+            self._build_pair(layout, (_t("Quietest"), 1, 127, int(parts[3])), (_t("Loudest"), 1, 127, int(parts[4])),
+                             _t("Choose the quietest, then click the loudest."))
 
-    # -- lists
-    def _build_menu(self, layout, current):
-        nested = [(text, target) for text, target in self.pick.options if isinstance(target, (list, tuple))]
+    # -- one list
+    def _build_list(self, layout, current):
+        nested = [(text, target) for text, target in self.pick.options if isinstance(target, (list, tuple))] \
+            if self.pick.kind == "menu" else []
         self.modes = []
         self.mode_buttons = []
+        start = 0
         if nested and len(nested) == len(self.pick.options):
-            # every choice has a second level (Layer: Hold / Switch / One-shot): the first
+            # every choice has a second level (Layer: Swap / Hold / One-shot): the first
             # level is a row of buttons, the second the list
             self.modes = nested
             row = QHBoxLayout()
             row.setSpacing(4)
-            start = 0
             for index, (text, subs) in enumerate(nested):
                 button = QPushButton(text)
                 button.setCheckable(True)
@@ -248886,16 +249553,17 @@ class PickPopup(QFrame):
         self.list.itemActivated.connect(lambda item: self._choose(item.data(Qt.UserRole)))
         layout.addWidget(self.list)
         self._current = current
-        self._entries = self.pick.flat_options()
+        self._entries = self.pick.entries()
         if self.modes:
             self.mode_buttons[start].setChecked(True)
-            self._entries = list(self.modes[start][1])
-        self.filter.setVisible(len(self.pick.flat_options()) > 12 and not self.modes)
+            self._show_mode(start, fill=False)
+        self.filter.setVisible(len(self._entries) > self.ROWS and not self.modes)
         self._fill()
 
-    def _show_mode(self, index):
-        self._entries = list(self.modes[index][1])
-        self._fill()
+    def _show_mode(self, index, fill=True):
+        self._entries = [(self.pick.shown(text, code), code) for text, code in self.modes[index][1]]
+        if fill:
+            self._fill()
 
     def _fill(self, *_):
         words = self.filter.text().lower().split()
@@ -248908,39 +249576,57 @@ class PickPopup(QFrame):
             self.list.addItem(item)
             if code == self._current:
                 self.list.setCurrentItem(item)
-        rows = max(1, min(self.list.count(), 12))
+        rows = max(1, min(self.list.count(), self.ROWS))
         self.list.setFixedHeight(rows * max(20, self.list.sizeHintForRow(0)) + 8)
         self.list.setMinimumWidth(200)
         self.adjustSize()
+        self._centre()
 
-    # -- numbers
-    def _build_numbers(self, layout, fields):
+    # -- two lists
+    def _build_pair(self, layout, first, second, hint):
+        note = QLabel(hint)
+        note.setStyleSheet("color: {};".format(self._muted))
+        layout.addWidget(note)
         grid = QGridLayout()
-        for row, (name, lo, hi, value) in enumerate(fields):
-            grid.addWidget(QLabel("{} ({} to {})".format(name, lo, hi)), row, 0)
-            spin = QSpinBox()
-            spin.setRange(lo, hi)
-            spin.setValue(max(lo, min(hi, value)))
-            spin.setMinimumWidth(80)
-            grid.addWidget(spin, row, 1)
-            self.spins.append(spin)
+        grid.setHorizontalSpacing(8)
+        for column, (name, lo, hi, value) in enumerate((first, second)):
+            grid.addWidget(QLabel(name), 0, column)
+            numbers = QListWidget()
+            numbers.setUniformItemSizes(True)
+            for n in range(lo, hi + 1):
+                item = QListWidgetItem(str(n))
+                item.setData(Qt.UserRole, n)
+                numbers.addItem(item)
+                if n == max(lo, min(hi, value)):
+                    numbers.setCurrentItem(item)
+            numbers.setFixedHeight(self.ROWS * max(20, numbers.sizeHintForRow(0)) + 8)
+            numbers.setMinimumWidth(110)
+            grid.addWidget(numbers, 1, column)
+            self.pair.append(numbers)
         layout.addLayout(grid)
-        use = QPushButton(_t("Use this"))
-        use.setDefault(True)
-        use.clicked.connect(self._use_numbers)
-        layout.addWidget(use)
-        for spin in self.spins:
-            spin.lineEdit().returnPressed.connect(self._use_numbers)
+        self.pair[1].itemClicked.connect(self._use_pair)
+        self.pair[1].itemActivated.connect(self._use_pair)
+        self.pair[0].itemActivated.connect(lambda _item: self.pair[1].setFocus())
 
-    def _use_numbers(self):
-        values = [spin.value() for spin in self.spins]
-        if self.pick.kind == "number":
-            self._choose(self.pick.code_fn(values[0]))
-        elif self.pick.kind == "cc":
+    def _use_pair(self, *_):
+        values = []
+        for numbers in self.pair:
+            item = numbers.currentItem()
+            if item is None:
+                return
+            values.append(item.data(Qt.UserRole))
+        if self.pick.kind == "cc":
             self._choose("MI_CC_{}_{}".format(values[0], values[1]))
         else:
-            lo, hi = min(values), max(values)
-            self._choose("HE_VEL_RANGE_{}_{}".format(lo, hi))
+            self._choose("HE_VEL_RANGE_{}_{}".format(min(values), max(values)))
+
+    def _centre(self):
+        """The choice in use in the middle of each list (so a list that runs from below
+        zero to above it opens on 0, with the rest either side)."""
+        for numbers in ([self.list] if self.list is not None else []) + self.pair:
+            item = numbers.currentItem()
+            if item is not None:
+                numbers.scrollToItem(item, QAbstractItemView.PositionAtCenter)
 
     def _choose(self, code_id):
         if code_id:
@@ -248957,11 +249643,20 @@ class PickPopup(QFrame):
             pos.setX(max(screen.left(), min(pos.x(), screen.right() - self.width())))
         self.move(pos)
         self.show()
-        if self.spins:
-            self.spins[0].setFocus()
-            self.spins[0].selectAll()
-        elif self.filter is not None and self.filter.isVisible():
+        if self.filter is not None and self.filter.isVisible():
             self.filter.setFocus()
+        elif self.list is not None:
+            self.list.setFocus()
+        elif self.pair:
+            self.pair[0].setFocus()
+        self._centre()
+        QTimer.singleShot(0, self._centre_later)
+
+    def _centre_later(self):
+        try:
+            self._centre()
+        except RuntimeError:
+            pass
 
     def closeEvent(self, ev):
         super().closeEvent(ev)
@@ -249032,7 +249727,7 @@ class _FamilyButton(QAbstractButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
         self.setAttribute(Qt.WA_Hover, True)
-        self.setFixedSize(148, 30)
+        self.setFixedSize(140, 30)
 
     def paintEvent(self, ev):
         qp = QPainter(self)
@@ -249066,8 +249761,67 @@ class _FamilyButton(QAbstractButton):
         qp.end()
 
 
+class _CategoryCard(QWidget):
+    """The card the categories sit in: a filled strip across the top reading CATEGORIES,
+    the category buttons under it. Painted from the theme, so it follows a theme switch."""
+
+    HEADER = 24
+
+    def __init__(self, inner, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, self.HEADER + 7, 8, 8)
+        layout.addWidget(inner)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+    def paintEvent(self, ev):
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.Antialiasing)
+        pop = Theme.is_pop()
+        body = QRectF(1.5, 1.5, self.width() - 3, self.height() - 3)
+        card, text = Theme.color("card"), Theme.color("text")
+        if pop:
+            line, strip, words = Theme.color("outline"), Theme.color("outline"), card
+        else:
+            # the Futuristic themes: a raised card with a soft edge, the strip a shade of it
+            line, strip, words = Theme.color("soft_line"), _mix(card, text, 0.16), text
+        path = QPainterPath()
+        path.addRoundedRect(body, 9, 9)
+        qp.fillPath(path, card)
+        qp.save()
+        qp.setClipPath(path)
+        qp.fillRect(QRectF(body.left(), body.top(), body.width(), self.HEADER), strip)
+        qp.restore()
+        qp.setBrush(Qt.NoBrush)
+        qp.setPen(QPen(line, 1.6 if pop else 1))
+        qp.drawPath(path)
+        font = QFont(qp.font())
+        font.setPointSizeF(7.5)
+        font.setBold(True)
+        font.setLetterSpacing(QFont.AbsoluteSpacing, 0.6)
+        qp.setFont(font)
+        qp.setPen(words)
+        qp.drawText(QRectF(body.left() + 11, body.top(), body.width() - 20, self.HEADER), Qt.AlignVCenter | Qt.AlignLeft,
+                    _t("CATEGORIES"))
+        qp.end()
+
+
+class _Divider(QWidget):
+    """The thin line between the categories and the keys."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(3)
+
+    def paintEvent(self, ev):
+        qp = QPainter(self)
+        colour = Theme.color("outline") if Theme.is_pop() else Theme.color("soft_line")
+        qp.fillRect(QRectF(1, 2, 1, self.height() - 4), _mix(colour, Theme.color("window"), 0.35 if Theme.is_pop() else 0.0))
+        qp.end()
+
+
 class _Pill(QAbstractButton):
-    """A small rounded button (Recent, Favourites, the piano's zones)."""
+    """A small rounded button (Low / Med / High in the screen settings)."""
 
     def __init__(self, text, parent=None, checkable=True):
         super().__init__(parent)
@@ -249138,50 +249892,62 @@ def heading(text):
 # ---------------------------------------------------------------------------------------------
 
 class Piano(QWidget):
-    """Six octaves of note keys in two rows. Click a key or drag it onto the keyboard."""
+    """Six octaves of note keys, C0 to B5, in one line. The keys are as wide as the room
+    allows; every other octave has a faint tint. Click a key or drag it onto the keyboard."""
 
     keycode_changed = pyqtSignal(str)
     hovered = pyqtSignal(str)
 
-    WHITE_W, WHITE_H, BLACK_W, BLACK_H, ROW_GAP = 30, 62, 20, 38, 10
+    OCTAVES = 6
+    WHITE_MAX, WHITE_MIN, HEIGHT = 30, 12, 104
     NOTES = ["C", "Cs", "D", "Ds", "E", "F", "Fs", "G", "Gs", "A", "As", "B"]
     BLACK = {1, 3, 6, 8, 10}
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, zone="MI"):
         super().__init__(parent)
-        self.prefix = "MI"
+        self.prefix = zone
         self.keycode_filter = None
-        self.keys = []              # (QRectF, code_id, is_black), black keys last
+        self.keys = []              # (QRectF, code_id, is_black, octave), black keys last
         self._hover = None
         self._press = None
         self.setMouseTracking(True)
-        self.setFixedSize(21 * self.WHITE_W + 2, 2 * self.WHITE_H + self.ROW_GAP + 2)
-        self.set_zone("MI")
+        whites = self.OCTAVES * 7
+        self.setFixedHeight(self.HEIGHT + 2)
+        self.setMinimumWidth(whites * self.WHITE_MIN + 2)
+        self.setMaximumWidth(whites * self.WHITE_MAX + 2)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.set_zone(zone)
+
+    def sizeHint(self):
+        return QSize(self.OCTAVES * 7 * self.WHITE_MAX + 2, self.HEIGHT + 2)
+
+    def resizeEvent(self, ev):
+        self.set_zone(self.prefix)
+        super().resizeEvent(ev)
 
     def set_zone(self, prefix):
         self.prefix = prefix
+        white_w = max(self.WHITE_MIN, min(self.WHITE_MAX, (self.width() - 2) / float(self.OCTAVES * 7)))
+        black_w, black_h = white_w * 0.64, self.HEIGHT * 0.60
         whites, blacks = [], []
-        for row in range(2):
-            top = 1 + row * (self.WHITE_H + self.ROW_GAP)
-            white = 0
-            for octave in range(row * 3, row * 3 + 3):
-                for index, note in enumerate(self.NOTES):
-                    code = "{}_{}".format(prefix, note) if octave == 0 else "{}_{}_{}".format(prefix, note, octave)
-                    if index in self.BLACK:
-                        blacks.append((QRectF(1 + white * self.WHITE_W - self.BLACK_W / 2, top, self.BLACK_W,
-                                              self.BLACK_H), code, True))
-                    else:
-                        whites.append((QRectF(1 + white * self.WHITE_W, top, self.WHITE_W, self.WHITE_H), code, False))
-                        white += 1
+        white = 0
+        for octave in range(self.OCTAVES):
+            for index, note in enumerate(self.NOTES):
+                code = "{}_{}".format(prefix, note) if octave == 0 else "{}_{}_{}".format(prefix, note, octave)
+                if index in self.BLACK:
+                    blacks.append((QRectF(1 + white * white_w - black_w / 2, 1, black_w, black_h), code, True, octave))
+                else:
+                    whites.append((QRectF(1 + white * white_w, 1, white_w, self.HEIGHT), code, False, octave))
+                    white += 1
         known = Keycode.code_id_to_keycode
         self.keys = [k for k in whites + blacks if k[1] in known]
         self.update()
 
     def codes(self):
-        return [code for _r, code, _b in self.keys]
+        return [key[1] for key in self.keys]
 
     def _at(self, pos):
-        for rect, code, _black in reversed(self.keys):
+        for rect, code, _black, _octave in reversed(self.keys):
             if rect.contains(pos):
                 return code
         return None
@@ -249229,15 +249995,18 @@ class Piano(QWidget):
         qp = QPainter(self)
         qp.setRenderHint(QPainter.Antialiasing)
         outline = Theme.color("outline") if Theme.is_pop() else Theme.color("lo" if "lo" in Theme.tokens() else "outline")
-        accent = family_qcolor("notes")
+        accent = code_qcolor(self.prefix + "_C")
         font = QFont(qp.font())
-        font.setPointSizeF(6.5)
+        font.setPointSizeF(7)
+        font.setBold(True)
         qp.setFont(font)
-        for rect, code, black in self.keys:
+        for rect, code, black, octave in self.keys:
             if black:
                 fill = QColor("#20242b")
             else:
                 fill = QColor("#ffffff") if not is_dark() else QColor("#e9ecf1")
+                if octave % 2:
+                    fill = _mix(fill, accent, 0.16)         # every other octave, faintly
             if code == self._hover:
                 fill = _mix(fill, accent, 0.55)
             if not self._allowed(code):
@@ -249245,10 +250014,9 @@ class Piano(QWidget):
             qp.setPen(QPen(outline, 1))
             qp.setBrush(fill)
             qp.drawRoundedRect(rect, 3, 3)
-            if not black and code.split("_")[1 if self.prefix == "MI" else 2] == "C":
-                qp.setPen(QColor("#5b6472"))
-                octave = code.rsplit("_", 1)[1] if code[-1].isdigit() and code.count("_") > self.prefix.count("_") + 1 else "0"
-                qp.drawText(rect.adjusted(0, 0, 0, -3), Qt.AlignHCenter | Qt.AlignBottom, "C" + octave)
+            if not black and code.split("_")[self.prefix.count("_") + 1] == "C":
+                qp.setPen(QColor("#3d4552"))
+                qp.drawText(rect.adjusted(-6, 0, 6, -4), Qt.AlignHCenter | Qt.AlignBottom, "C{}".format(octave))
         qp.end()
 
 
@@ -249298,6 +250066,221 @@ class ChordLists(QWidget):
 # The picker
 # ---------------------------------------------------------------------------------------------
 
+class DawChooser(QFrame):
+    """Which DAW the DAW Control keys send shortcuts for (saved on the keyboard straight
+    away). The old DAW tab's own logic and shared state: tabbed_keycodes.DAWTab."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from tabbed_keycodes import DAWTab
+        self._tab = DAWTab
+        self.MAC_ONLY = DAWTab.MAC_ONLY
+        self.setObjectName("dawChooser")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.title = _Themed(_t("Your DAW"), size=9, bold=True)
+        row.addWidget(self.title)
+        self.daw_combo = QComboBox()
+        self.daw_combo.addItems(DAWTab.DAW_NAMES)
+        self.daw_combo.setMinimumWidth(170)
+        self.daw_combo.currentIndexChanged.connect(self._on_daw_chosen)
+        row.addWidget(self.daw_combo)
+        row.addSpacing(10)
+        self.os_label = _Themed(_t("Computer"), size=9, bold=True)
+        row.addWidget(self.os_label)
+        self.os_combo = QComboBox()
+        self.os_combo.addItems(["Windows", "Mac"])
+        self.os_combo.setMinimumWidth(100)
+        self.os_combo.currentIndexChanged.connect(self._on_os_chosen)
+        row.addWidget(self.os_combo)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.daw_status = _Themed("", token="muted", size=8)
+        self.daw_status.setWordWrap(True)
+        layout.addWidget(self.daw_status)
+        self.note = _Themed(_t("The keys below send this DAW's shortcuts. Choose the one you use, or keys like "
+                               "Play, Record and Undo send the wrong shortcuts."), token="muted", size=8)
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        self.restyle()
+        DAWTab._instances.append(self)
+        self.destroyed.connect(lambda _=None, me=self: DAWTab._forget(me))
+        self._sync_selector()
+
+    def restyle(self):
+        t = Theme.tokens()
+        self.setStyleSheet("#dawChooser {{ background: {card}; border: 1px solid {outline}; border-radius: 8px; }}"
+                           .format(**t))
+
+    def changeEvent(self, ev):
+        if ev.type() in (QEvent.PaletteChange, QEvent.StyleChange) and not getattr(self, "_styling", False):
+            self._styling = True
+            try:
+                self.restyle()
+            finally:
+                self._styling = False
+        super().changeEvent(ev)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        # (the DAW can also be changed on the keyboard, so it is read again)
+        if self._tab._keyboard is not None:
+            self._tab._refresh_state()
+
+    # the selector's behaviour is the old DAW tab's, used as it is
+    def _sync_selector(self):
+        try:
+            self._tab._sync_selector(self)
+        except RuntimeError:
+            self._tab._forget(self)
+
+    def _apply(self, index, mac):
+        self._tab._apply(self, index, mac)
+
+    def _on_daw_chosen(self, index):
+        self._tab._on_daw_chosen(self, index)
+
+    def _on_os_chosen(self, index):
+        self._tab._on_os_chosen(self, index)
+
+
+class PcKeyboard(QWidget):
+    """The computer keyboard picture, fitted to the room again on every resize: the fullest
+    picture that fits (with the number pad, without it, or the main block only), and the
+    keys that picture leaves out as tiles of the same key size underneath. One scale for
+    all of it."""
+
+    MIN_SCALE = 0.5         # below this the picture stops shrinking and the page scrolls sideways
+    GOOD_SCALE = 0.85       # a fuller picture is used only if it need not shrink below this
+
+    def __init__(self, picker):
+        super().__init__()
+        from widgets.display_keyboard_defs import ansi_100, ansi_80, ansi_70
+        import keycodes.keycodes as K
+        self.picker = picker
+        self.choices = ((ansi_100, []), (ansi_80, list(K.KEYCODES_BASIC_NUMPAD)),
+                        (ansi_70, list(K.KEYCODES_BASIC_NUMPAD) + list(K.KEYCODES_BASIC_NAV)))
+        self._natural = {}          # index of a choice -> (width, height, key size) at full size
+        self.index = None
+        self.board = None
+        self.extra = []
+        self.scale = 1.0
+        self._font = None           # the size of the keys' text now, in points
+        self._font_full = None      # ... and at full size
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumWidth(int(self.natural(2)[0] * self.MIN_SCALE))
+        self.fit(max(self.minimumWidth(), picker.stack.width() - 30))
+
+    def _new_board(self, index):
+        from widgets.display_keyboard import DisplayKeyboard
+        board = DisplayKeyboard(self.choices[index][0])
+        board.layout.setContentsMargins(0, 0, 0, 0)
+        return board
+
+    def natural(self, index):
+        """(width, height, key size) of a picture at full size. The width and height are
+        counted from the key grid (four cells to a key), so every row and every column,
+        the gaps between the blocks as well, keeps its share at any scale."""
+        if index not in self._natural:
+            board = self._new_board(index)
+            hint = board.sizeHint()
+            board.resize(hint)
+            board.layout.activate()
+            sizes = sorted(b.width() for b in board.buttons)
+            key = sizes[0] if sizes else TILE
+            gap = max(0, board.layout.horizontalSpacing())
+            cell = (key + gap) / 4.0
+            if self._font_full is None and board.buttons:
+                size = board.buttons[0].font().pointSizeF()
+                self._font_full = size if size > 0 else 9.0
+            self._natural[index] = (int(board.layout.columnCount() * cell), int(board.layout.rowCount() * cell), key)
+            board.deleteLater()
+        return self._natural[index]
+
+    def choose(self, room):
+        """(index, scale): the fullest picture that fits well, else the main block shrunk to fit."""
+        for index in range(len(self.choices)):
+            scale = min(1.0, room / float(self.natural(index)[0]))
+            if scale >= self.GOOD_SCALE:
+                return index, scale
+        last = len(self.choices) - 1
+        return last, max(self.MIN_SCALE, min(1.0, room / float(self.natural(last)[0])))
+
+    def fit(self, room):
+        index, scale = self.choose(room)
+        picker = self.picker
+        if index != self.index:
+            if self.board is not None:
+                self.board.setParent(None)
+                self.board.deleteLater()
+            for tile in self.extra:
+                tile.setParent(None)
+                tile.deleteLater()
+            self.index = index
+            self.board = self._new_board(index)
+            self.board.setParent(self)
+            # The keys are placed here, cell by cell, and not by the picture's grid layout:
+            # that gives rows and columns different sizes when the picture is not at full
+            # size (it leaves the spacing out of rows it counts as empty).
+            grid = self.board.layout
+            self.cells = []
+            for at in range(grid.count()):
+                row, column, rows, columns = grid.getItemPosition(at)
+                self.cells.append((grid.itemAt(at).widget(), row, column, rows, columns))
+            self.grid_size = (grid.rowCount(), grid.columnCount())
+            while grid.count():
+                grid.takeAt(0)
+            for button in self.board.buttons:
+                button.setMinimumSize(0, 0)
+                button.installEventFilter(picker)
+            self._font = None
+            self.board.keycode_changed.connect(picker.activate)
+            self.board.show()
+            shown = {button.keycode.code_id for button in self.board.buttons}
+            self.extra = []
+            for kc in self.choices[index][1]:
+                if kc.code_id not in shown and picker.allowed(kc.code_id):
+                    tile = picker._tile(kc.code_id)
+                    tile.setParent(self)
+                    tile.show()
+                    self.extra.append(tile)
+        self.scale = scale
+        width, height, key = self.natural(index)
+        self.board.setFixedSize(int(width * scale), int(height * scale))
+        self.board.move(0, 0)
+        rows, columns = self.grid_size
+        cell_w, cell_h = self.board.width() / float(columns), self.board.height() / float(rows)
+        between = max(2, int(round(GAP * scale)))
+        for button, row, column, row_span, column_span in self.cells:
+            x, y = int(round(column * cell_w)), int(round(row * cell_h))
+            button.setGeometry(x, y, int(round((column + column_span) * cell_w)) - x - between,
+                               int(round((row + row_span) * cell_h)) - y - between)
+        # the keys' text shrinks with them (in half points, so it is not restyled at every pixel)
+        points = round((self._font_full or 9.0) * max(0.68, min(1.0, scale)) * 2) / 2.0
+        if points != self._font:
+            self._font = points
+            sheet = "" if scale >= 0.97 else "font-size: {}pt; padding: 0px;".format(points)
+            for button in self.board.buttons:
+                button.setStyleSheet(sheet)
+        side = max(24, int(round(key * scale)))
+        gap = between
+        x, y = 0, self.board.height() + (gap * 2 if self.extra else 0)
+        for tile in self.extra:
+            tile.setFixedSize(side, side)
+            if x and x + side > max(room, self.board.width()):
+                x, y = 0, y + side + gap
+            tile.move(x, y)
+            x += side + gap
+        self.setFixedHeight(y + side if self.extra else self.board.height())
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.fit(self.width())
+
+
 class KeyPicker(QWidget):
 
     keycode_changed = pyqtSignal(str)       # a key was clicked: put it on the selected key
@@ -249310,9 +250293,9 @@ class KeyPicker(QWidget):
         self.keycode_filter = keycode_filter
         self.current = ""
         self.family = ""
-        self.pages = {}                 # family / "recent" / "favourites" -> QScrollArea
+        self.pages = {}                 # family -> QScrollArea
         self.tiles = []                 # every live tile
-        self._mode = None               # "family", "search", "recent", "favourites"
+        self._mode = None               # "family" or "search"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 6)
@@ -249326,12 +250309,6 @@ class KeyPicker(QWidget):
         self.search_box.setMinimumHeight(36)
         self.search_box.textChanged.connect(self._search_soon)
         top.addWidget(self.search_box, 1)
-        self.recent_button = _Pill(_t("Recent"))
-        self.recent_button.clicked.connect(lambda: self._show_list("recent"))
-        top.addWidget(self.recent_button)
-        self.favourites_button = _Pill(_t("Favourites"))
-        self.favourites_button.clicked.connect(lambda: self._show_list("favourites"))
-        top.addWidget(self.favourites_button)
         outer.addLayout(top)
 
         body = QHBoxLayout()
@@ -249347,9 +250324,11 @@ class KeyPicker(QWidget):
             self.family_buttons[family] = button
         side = QVBoxLayout()
         side.setContentsMargins(0, 0, 0, 0)
-        side.addWidget(self.sidebar)
+        self.category_card = _CategoryCard(self.sidebar)
+        side.addWidget(self.category_card)
         side.addStretch(1)
         body.addLayout(side)
+        body.addWidget(_Divider())
         self.stack = QStackedWidget()
         body.addWidget(self.stack, 1)
         outer.addLayout(body, 1)
@@ -249362,7 +250341,6 @@ class KeyPicker(QWidget):
         self._search_timer.setInterval(120)
         self._search_timer.timeout.connect(self._run_search)
 
-        store().listeners.append(self._lists_changed)
         KeycodeDisplay.notify_keymap_override(self)
         ui_mode.on_change(self._mode_changed)
         self._arrange_sidebar()
@@ -249407,10 +250385,8 @@ class KeyPicker(QWidget):
         for button in self.family_buttons.values():
             self.sidebar_layout.removeWidget(button)
             button.setParent(None)
-        rows = (len(families) + 1) // 2
-        rows = max(rows, 1)
-        if len(families) == len(key_catalog.FAMILIES):
-            rows = key_catalog.SIDEBAR_ROWS
+        columns = key_catalog.SIDEBAR_COLUMNS if len(families) > 10 else 2
+        rows = max(1, -(-len(families) // columns))
         for index, family in enumerate(families):
             button = self.family_buttons[family]
             self.sidebar_layout.addWidget(button, index % rows, index // rows)
@@ -249452,8 +250428,6 @@ class KeyPicker(QWidget):
             return
         if self._mode == "search" and self.search_box.text().strip():
             self._run_search()
-        elif self._mode in ("recent", "favourites"):
-            self._show_list(self._mode)
         else:
             self.show_family(self.family)
 
@@ -249528,7 +250502,6 @@ class KeyPicker(QWidget):
             self.anykey.emit()
             return
         self._focus(code_id)
-        store().add_recent(code_id)
         try:
             code_id = Keycode.normalize(code_id)
         except Exception:
@@ -249540,8 +250513,6 @@ class KeyPicker(QWidget):
             return
         self.family = family
         self._mode = "family"
-        self.recent_button.setChecked(False)
-        self.favourites_button.setChecked(False)
         for key, button in self.family_buttons.items():
             button.setChecked(key == family)
         if self.search_box.text():
@@ -249559,6 +250530,10 @@ class KeyPicker(QWidget):
         page, layout = self._new_page()
         basic = self.basic()
         first = True
+        flow = None
+        if family == "daw":
+            layout.addWidget(DawChooser())
+            layout.addSpacing(4)
         for group in key_catalog.catalog().get(family, []):
             if basic and group.advanced:
                 continue
@@ -249589,7 +250564,8 @@ class KeyPicker(QWidget):
                     layout.addSpacing(6)
                 layout.addWidget(heading(_t(group.heading)))
             first = False
-            flow = None
+            if not group.join:
+                flow = None
             for widget in widgets:
                 if isinstance(widget, KeyTile):
                     if flow is None:
@@ -249604,7 +250580,7 @@ class KeyPicker(QWidget):
 
     def _build_special(self, special):
         if special.kind == "piano":
-            return self._build_piano()
+            return self._build_piano(special)
         if special.kind == "pckeyboard":
             return self._build_pc_keyboard(special)
         if special.kind == "gamepad":
@@ -249618,8 +250594,10 @@ class KeyPicker(QWidget):
             return lists
         return None
 
-    def _build_piano(self):
-        if not self.allowed("MI_C"):
+    def _build_piano(self, special):
+        """The piano of one zone: the main notes, the Key split notes or the Triple split notes."""
+        zone = special.zone
+        if not self.allowed(zone + "_C"):
             return None
         holder = QWidget()
         layout = QVBoxLayout(holder)
@@ -249631,7 +250609,7 @@ class KeyPicker(QWidget):
             microtonal_on = microtonal().enabled()
         except Exception:
             pass
-        if microtonal_on:
+        if microtonal_on and zone == "MI":
             # the keyboard is in microtonal mode: its note keys are the notes of the tuning
             from tabbed_keycodes import MicrotonalNotesTab
             notes = MicrotonalNotesTab(holder)
@@ -249639,64 +250617,17 @@ class KeyPicker(QWidget):
             notes.keycode_changed.connect(self.activate)
             layout.addWidget(notes)
             return holder
-        piano = Piano()
+        piano = Piano(zone=zone)
         piano.keycode_filter = self.keycode_filter
         piano.keycode_changed.connect(self.activate)
         piano.hovered.connect(self.hovered)
-        if not self.basic():
-            row = QHBoxLayout()
-            row.setSpacing(6)
-            zones = []
-            for text, prefix in ((_t("Main notes"), "MI"), (_t("Key split notes"), "MI_SPLIT"),
-                                 (_t("Triple split notes"), "MI_SPLIT2")):
-                pill = _Pill(text)
-                pill.setChecked(prefix == "MI")
-                zones.append((pill, prefix))
-                row.addWidget(pill)
-
-            def choose(prefix):
-                for pill, p in zones:
-                    pill.setChecked(p == prefix)
-                piano.set_zone(prefix)
-            for pill, prefix in zones:
-                pill.clicked.connect(lambda _c=False, p=prefix: choose(p))
-            row.addStretch(1)
-            layout.addLayout(row)
-        layout.addWidget(piano, 0, Qt.AlignLeft)
+        layout.addWidget(piano)
         return holder
 
     def _build_pc_keyboard(self, special):
-        from widgets.display_keyboard import DisplayKeyboard
-        from widgets.display_keyboard_defs import ansi_100, ansi_80, ansi_70
-        import keycodes.keycodes as K
         if not self.allowed("KC_A"):
             return None
-        room = max(560, self.stack.width() - 30)
-        holder = QWidget()
-        layout = QVBoxLayout(holder)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        board = None
-        extra = []
-        for definition, rest in ((ansi_100, []), (ansi_80, K.KEYCODES_BASIC_NUMPAD),
-                                 (ansi_70, K.KEYCODES_BASIC_NUMPAD + K.KEYCODES_BASIC_NAV)):
-            candidate = DisplayKeyboard(definition)
-            if candidate.sizeHint().width() <= room or definition is ansi_70:
-                board, extra = candidate, rest
-                break
-            candidate.deleteLater()
-        board.keycode_changed.connect(self.activate)
-        for button in board.buttons:
-            button.installEventFilter(self)
-        layout.addWidget(board, 0, Qt.AlignLeft)
-        shown = {button.keycode.code_id for button in board.buttons}
-        extra = [kc.code_id for kc in extra if kc.code_id not in shown and self.allowed(kc.code_id)]
-        if extra:
-            flow = Flow()
-            for code in extra:
-                flow.add(self._tile(code))
-            layout.addWidget(flow)
-        return holder
+        return PcKeyboard(self)
 
     def eventFilter(self, obj, ev):
         # hovering a key of the computer keyboard picture shows it in the information panel
@@ -249742,7 +250673,7 @@ class KeyPicker(QWidget):
             self._gp_filter.hide()
         return self._gp_filter
 
-    # -- search, recent, favourites ---------------------------------------------------------
+    # -- search -------------------------------------------------------------------------------
 
     def _clear_search_page(self):
         while self.search_layout.count():
@@ -249773,8 +250704,6 @@ class KeyPicker(QWidget):
         self._mode = "search"
         for button in self.family_buttons.values():
             button.setChecked(False)
-        self.recent_button.setChecked(False)
-        self.favourites_button.setChecked(False)
         self._clear_search_page()
         results = key_catalog.search(text, keycode_filter=self.allowed, basic=self.basic(), limit=40)
         if not results:
@@ -249822,43 +250751,6 @@ class KeyPicker(QWidget):
                 about.setText(key_catalog.description_of(new_code))
             tile.choice_changed.connect(follow)
         return row
-
-    def _show_list(self, which):
-        self._mode = which
-        for button in self.family_buttons.values():
-            button.setChecked(False)
-        self.recent_button.setChecked(which == "recent")
-        self.favourites_button.setChecked(which == "favourites")
-        self.search_box.blockSignals(True)
-        self.search_box.clear()
-        self.search_box.blockSignals(False)
-        self._clear_search_page()
-        codes = store().recent if which == "recent" else store().favourites
-        codes = [c for c in codes if self.allowed(c) and (key_catalog.family_of(c) or Keycode.find_by_code_id(c))]
-        if which == "recent":
-            self.search_layout.addWidget(heading(_t("The last keys you put on the keyboard")))
-            empty = _t("Nothing yet. Keys you put on the keyboard are kept here, the last 20 of them.")
-        else:
-            self.search_layout.addWidget(heading(_t("Your favourites")))
-            empty = _t('Nothing yet. Choose a key, then press "Add to favourites" beside the keyboard.')
-        if not codes:
-            self.search_layout.addWidget(_Themed(empty, token="muted", size=9))
-        else:
-            flow = Flow()
-            for code in codes:
-                flow.add(self._tile(code, key_catalog.name_of(code)))
-            self.search_layout.addWidget(flow)
-        self.search_layout.addStretch(1)
-        self.stack.setCurrentWidget(self.search_page)
-
-    def _lists_changed(self):
-        self.objectName()       # (RuntimeError if this picker is gone: the store then drops it)
-        if self._mode in ("recent", "favourites") and self.isVisible():
-            self._show_list(self._mode)
-
-    def note_assigned(self, code_id):
-        """A key was put on the keyboard by another route (a drop): it counts as recent too."""
-        store().add_recent(code_id)
 from PyQt5.QtCore import pyqtSignal
 
 from keycodes.keycodes import Keycode
